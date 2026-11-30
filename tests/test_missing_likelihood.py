@@ -13,9 +13,9 @@
 #   limitations under the License.
 """Missing endogenous values keep the requested likelihood and parent.
 
-A NaN in an outcome used to short-circuit ``_emit_free_rv`` to a masked
+A NaN in an outcome used to short-circuit the likelihood to a masked
 Normal and return the structural mean. Children then ignored the parent
-on rows where it was measured.
+on rows where it was measured. The scan compiler had the same family drop.
 """
 
 from __future__ import annotations
@@ -204,3 +204,97 @@ def test_unknown_family_with_missing_values_does_not_become_normal() -> None:
     })
     with pytest.raises(ValueError, match="family 'gamma'"):
         pathmc.model("Y ~ X", data=data, families={"Y": "gamma"})
+
+
+def _panel(columns: dict[str, np.ndarray]) -> pd.DataFrame:
+    n_units, _n_times = next(iter(columns.values())).shape
+    rows = []
+    for unit in range(n_units):
+        for time, _ in enumerate(columns["X"][unit], start=1):
+            row = {"unit": f"U{unit}", "time": time}
+            for name, values in columns.items():
+                row[name] = values[unit, time - 1]
+            rows.append(row)
+    return pd.DataFrame(rows)
+
+
+@pytest.mark.parametrize(
+    ("family", "draw"),
+    [
+        ("bernoulli", lambda rng: rng.binomial(1, 0.5, size=(2, 4))),
+        ("poisson", lambda rng: rng.poisson(2, size=(2, 4))),
+        ("negbinomial", lambda rng: rng.negative_binomial(3, 0.4, size=(2, 4))),
+        ("studentt", lambda rng: rng.standard_t(4, size=(2, 4))),
+    ],
+)
+def test_panel_missing_outcome_keeps_requested_family(family: str, draw) -> None:
+    rng = np.random.default_rng(14)
+    y = draw(rng).astype(float)
+    y[0, 2] = np.nan
+    x = np.arange(8, dtype=float).reshape(2, 4)
+    model = pathmc.model(
+        "Y ~ lag(Y) + X",
+        data=_panel({"X": x, "Y": y}),
+        panel={"unit": "unit", "time": "time"},
+        families={"Y": family},
+    )
+    pymc_model = model.pymc_model
+
+    assert _observed_op_name(pymc_model, "Y") == _FAMILY_OP[family]
+    free = {rv.name for rv in pymc_model.free_RVs}
+    assert "Y_unobserved" in free
+    if family in _SCALELESS:
+        assert "sigma_Y" not in free
+    else:
+        assert "sigma_Y" in free
+        assert "nu_Y" in free
+
+
+def test_panel_unknown_family_with_missing_values_does_not_become_normal() -> None:
+    data = _panel({
+        "X": np.arange(8, dtype=float).reshape(2, 4),
+        "Y": np.array([[0.0, 1.0, np.nan, 0.0], [1.0, 0.0, 1.0, 0.0]]),
+    })
+    with pytest.raises(ValueError, match="family 'gamma'"):
+        pathmc.model(
+            "Y ~ lag(Y) + X",
+            data=data,
+            panel={"unit": "unit", "time": "time"},
+            families={"Y": "gamma"},
+        )
+
+
+def test_panel_missing_gaussian_mediator_is_conditioned_on() -> None:
+    """A non-Gaussian panel still reads measured mediator rows, not ``mu``."""
+    mediator = np.array([[0.2, 1.5, np.nan, -0.4], [0.8, np.nan, 1.1, -0.2]])
+    data = _panel({
+        "X": np.arange(8, dtype=float).reshape(2, 4),
+        "M": mediator,
+        "Y": np.zeros((2, 4)),
+    })
+    model = pathmc.model(
+        "M ~ X\nY ~ M + lag(X)",
+        data=data,
+        panel={"unit": "unit", "time": "time"},
+        families={"Y": "studentt"},
+    )
+    pymc_model = model.pymc_model
+    ancestor_names = {
+        node.name
+        for node in ancestors([pymc_model["mu_Y"]])
+        if getattr(node, "name", None)
+    }
+    assert "_obs_carry_M" in ancestor_names
+
+    point = dict(pymc_model.initial_point())
+    point["beta_M"] = _set_beta(pymc_model, "M", {"Intercept": 0.0, "X": 0.0})
+    point["beta_Y"] = _set_beta(
+        pymc_model, "Y", {"Intercept": 0.0, "M": 1.0, "lag(X)": 0.0}
+    )
+    mu_y = _mu_at_point(pymc_model, "Y", point)
+    observed = np.isfinite(mediator.T)
+    np.testing.assert_allclose(mu_y[observed], mediator.T[observed])
+    # Missing cells fall back to the structural mean. A mean plug-in is 0
+    # on the measured cells too, which is the failure this rejects.
+    np.testing.assert_allclose(mu_y[~observed], 0.0)
+    assert np.max(np.abs(mu_y[observed])) > 0

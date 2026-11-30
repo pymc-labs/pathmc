@@ -2026,10 +2026,9 @@ def _reject_nan_predictors(
     """Raise if a purely-exogenous (predictor) column contains NaN/inf.
 
     Outcome (endogenous, LHS) variables get missing-data support.
-    ``_emit_free_rv`` emits the requested family with a masked observed
-    array and returns the imputed variable, so a child equation conditions
-    on measured rows. ``_compile_scan_panel`` still wraps a sparse outcome
-    in ``pm.Normal``.
+    ``_emit_free_rv`` and ``_compile_scan_panel`` emit the requested
+    family with a masked observed array. A child equation conditions on
+    measured parent rows, not on the structural mean everywhere.
 
     Predictors have no equivalent handling. A NaN predictor is fed
     straight into a ``pm.Data`` node and from there into ``mu`` via plain
@@ -3251,11 +3250,26 @@ def _compile_scan_panel(
                 v for v in stochastic_carry_vars if v not in block_vars
             ]
         lagged_observed_vars = set(stochastic_carry_vars) | set(discrete_carry_vars)
-        # Contemporaneous non-Gaussian parents are not in the lag carry.
-        # Estimation still has to read the observed column, not an auxiliary
-        # draw or the parent's structural mean (issue #596).
+        # Contemporaneous parents are not in the lag carry. Estimation
+        # still has to read the observed column, not an auxiliary draw or
+        # the parent's structural mean (issue #596). A Gaussian mediator
+        # with any NaN is outside the all-Gaussian carry switch, so it
+        # joins that set (issue #739).
+        sparse_gaussian_parents = {
+            base
+            for reg in spec.regressions
+            for term in reg.terms
+            if term.lag_of is None
+            for base in _scan_term_base_vars(term)
+            if base not in latent
+            and base in sparse_panel_data
+            and families.get(base, "gaussian") == "gaussian"
+        }
         unlagged_observed_parents = sorted(
-            _scan_observed_contemporaneous_parents(spec, families, latent)
+            (
+                _scan_observed_contemporaneous_parents(spec, families, latent)
+                | sparse_gaussian_parents
+            )
             - lagged_observed_vars
         )
         unlagged_observed_parent_set = set(unlagged_observed_parents)
@@ -3888,13 +3902,31 @@ def _compile_scan_panel(
             elif var in block_outputs:
                 pm.Deterministic(var, block_outputs[var])
             elif var in sparse_panel_data:
-                sigma = sigma_rvs[var]
-                pm.Normal(
-                    var,
-                    mu=mu_all,
-                    sigma=sigma,
-                    observed=sparse_panel_data[var],
-                )
+                observed = _observation_for_family(var, sparse_panel_data[var], family)
+                if family == "bernoulli":
+                    pm.Bernoulli(var, p=mu_all, observed=observed)
+                elif family == "poisson":
+                    pm.Poisson(var, mu=mu_all, observed=observed)
+                elif family == "negbinomial":
+                    alpha_disp = scan_model[f"alpha_disp_{var}"]
+                    pm.NegativeBinomial(
+                        var, mu=mu_all, alpha=alpha_disp, observed=observed
+                    )
+                elif family == "studentt":
+                    pm.StudentT(
+                        var,
+                        nu=scan_model[f"nu_{var}"],
+                        mu=mu_all,
+                        sigma=sigma_rvs[var],
+                        observed=observed,
+                    )
+                else:
+                    pm.Normal(
+                        var,
+                        mu=mu_all,
+                        sigma=sigma_rvs[var],
+                        observed=observed,
+                    )
             elif family == "bernoulli":
                 pm.Bernoulli(var, p=mu_all, shape=(n_times, n_units))
             elif family == "poisson":
