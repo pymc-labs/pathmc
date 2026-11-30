@@ -347,12 +347,13 @@ def test_get_test_results_order_invariant_and_shape(synthetic_df):
 def test_recovery_fullS_pins_directed_edges(synthetic_df):
     model = _make(target="Y", target_edge_rule="fullS")
     model.fit(synthetic_df, drivers=DRIVERS)
-    # Observed empirically and pinned to lock in behaviour.
+    # Compelled target edges stay directed. C—D is absent on this sample:
+    # once the target is a candidate separator, the skeleton finds
+    # C ⊥ D | {B, Y} (no smaller set separates) and deletes the edge.
     assert model.get_directed_edges() == [("B", "Y"), ("C", "Y"), ("D", "Y")]
     assert model.get_undirected_edges() == [
         ("A", "B"),
         ("A", "C"),
-        ("C", "D"),
     ]
 
 
@@ -394,12 +395,12 @@ def test_recovery_pins_directed_edges_other_rules(
 ):
     model = _make(target="Y", target_edge_rule=rule)
     model.fit(synthetic_df, drivers=DRIVERS)
-    # Observed empirically and pinned to lock in behaviour for all three rules.
+    # Same skeleton as the fullS pin: compelled target edges stay directed,
+    # and C—D is deleted given {B, Y}.
     assert model.get_directed_edges() == expected_directed
     assert model.get_undirected_edges() == [
         ("A", "B"),
         ("A", "C"),
-        ("C", "D"),
     ]
 
 
@@ -612,3 +613,67 @@ def test_fit_preserves_reversible_cpdag():
     cpdag = model.to_digraph()
     for c in cdags:
         assert pathmc.same_markov_equivalence_class(c, cpdag)
+
+
+def _strong_linear_df(columns: dict[str, np.ndarray]) -> pd.DataFrame:
+    """Standardize columns from the n=8000, coefficient 1.6, noise sd 0.3 probes."""
+    df = pd.DataFrame(columns)
+    return (df - df.mean()) / df.std()
+
+
+def _mediator_with_child_df() -> pd.DataFrame:
+    """Standardized data from ``A → Y → B``, ``C → Y``."""
+    rng = np.random.default_rng(1)
+    n = 8000
+    coef, sd = 1.6, 0.3
+    a = rng.normal(size=n)
+    c = rng.normal(size=n)
+    y = coef * a + coef * c + rng.normal(scale=sd, size=n)
+    b = coef * y + rng.normal(scale=sd, size=n)
+    return _strong_linear_df({"A": a, "B": b, "C": c, "Y": y})
+
+
+def _reversible_fork_df() -> pd.DataFrame:
+    """Standardized data from ``B → A ← C``, ``B → Y`` (``Y`` is a sink)."""
+    rng = np.random.default_rng(1)
+    n = 8000
+    coef, sd = 1.6, 0.3
+    b = rng.normal(size=n)
+    c = rng.normal(size=n)
+    a = coef * b + coef * c + rng.normal(scale=sd, size=n)
+    y = coef * b + rng.normal(scale=sd, size=n)
+    return _strong_linear_df({"A": a, "B": b, "C": c, "Y": y})
+
+
+def test_target_with_a_child_separates_drivers_and_orients_outward():
+    # A → Y → B, C → Y. Given Y, A ⊥ B and C ⊥ B, so the driver skeleton must
+    # drop those edges. The collider A → Y ← C plus Meek R1 compels Y → B;
+    # committing every target edge toward Y reverses that compelled edge.
+    model = _make(target="Y", target_edge_rule="any", bf_thresh=1.0)
+    model.fit(_mediator_with_child_df(), drivers=["A", "B", "C"])
+
+    assert model.get_directed_edges() == [("A", "Y"), ("C", "Y"), ("Y", "B")]
+    assert model.get_undirected_edges() == []
+    true = "digraph { A -> Y; C -> Y; Y -> B; }"
+    assert pathmc.same_markov_equivalence_class(model.to_digraph(), true)
+    cdags = model.get_all_cdags_from_cpdag()
+    assert len(cdags) == 1
+    assert pathmc.same_markov_equivalence_class(cdags[0], true)
+
+
+def test_reversible_target_edge_stays_undirected_and_both_dags_are_enumerated():
+    # Fork B → A ← C, B → Y. Compelled edges are only the collider into A.
+    # B—Y is reversible: forcing it toward Y drops the other MEC member even
+    # though same_markov_equivalence_class still accepts that DAG.
+    model = _make(target="Y", target_edge_rule="any", bf_thresh=1.0)
+    model.fit(_reversible_fork_df(), drivers=["A", "B", "C"])
+
+    assert model.get_directed_edges() == [("B", "A"), ("C", "A")]
+    assert model.get_undirected_edges() == [("B", "Y")]
+    cdags = model.get_all_cdags_from_cpdag()
+    assert len(cdags) == 2
+    assert sum('"B" -> "Y"' in dag for dag in cdags) == 1
+    assert sum('"Y" -> "B"' in dag for dag in cdags) == 1
+    cpdag = model.to_digraph()
+    for dag in cdags:
+        assert pathmc.same_markov_equivalence_class(dag, cpdag)
