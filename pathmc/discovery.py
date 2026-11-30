@@ -575,16 +575,8 @@ class TBFPC:
             forbidden = self._has_forbidden(xi, self.target)
 
             if self.target_edge_rule == "any":
-                keep = True
-                for S in all_sets:
-                    if self._ci_independent(df, xi, self.target, S):
-                        self._set_sep(xi, self.target, S)
-                        keep = False
-                        break
-                if keep:
-                    self._add_undirected(xi, self.target)
-                else:
-                    self._remove_all(xi, self.target)
+                separated = self._record_first_separator(df, xi, self.target, all_sets)
+                self._retain_adjacency(xi, self.target, separated=separated)
 
             elif self.target_edge_rule == "conservative":
                 if forbidden:
@@ -603,12 +595,9 @@ class TBFPC:
                     self._add_undirected(xi, self.target)
 
             elif self.target_edge_rule == "fullS":
-                S = tuple(neighbor_sets)
-                if self._ci_independent(df, xi, self.target, S):
-                    self._set_sep(xi, self.target, S)
-                    self._remove_all(xi, self.target)
-                else:
-                    self._add_undirected(xi, self.target)
+                full_set = (tuple(neighbor_sets),)
+                separated = self._record_first_separator(df, xi, self.target, full_set)
+                self._retain_adjacency(xi, self.target, separated=separated)
 
     def _test_driver_skeleton(self, df: pd.DataFrame, drivers: Sequence[str]) -> None:
         """Phase 2: build the undirected driver skeleton via pairwise CI tests.
@@ -624,21 +613,11 @@ class TBFPC:
             if self.target not in others and self.target not in (xi, xj):
                 others.append(self.target)
             max_k = min(self.max_conditioning_set_size, len(others))
-            dependent = True
-            sep_rec = False
-            for k in range(max_k + 1):
-                for S in it.combinations(others, k):
-                    if self._ci_independent(df, xi, xj, S):
-                        self._set_sep(xi, xj, S)
-                        dependent = False
-                        sep_rec = True
-                        break
-                if sep_rec:
-                    break
-            if dependent:
-                self._add_undirected(xi, xj)
-            else:
-                self._remove_all(xi, xj)
+            sets = [
+                tuple(S) for k in range(max_k + 1) for S in it.combinations(others, k)
+            ]
+            separated = self._record_first_separator(df, xi, xj, sets)
+            self._retain_adjacency(xi, xj, separated=separated)
 
     def fit(self, df: pd.DataFrame, drivers: Sequence[str]) -> TBFPC:
         """Fit the TBF-PC procedure to *df*.
