@@ -109,3 +109,47 @@ def test_stochastic_latent_intervention_replaces_the_named_rv(mock_pymc_sample):
     assert float(held.mean("M")) == pytest.approx(0.0)
     assert float(held.mean("Y")) == pytest.approx(1.0)
     assert float(held.mean("Y")) != pytest.approx(leaked)
+
+
+@pytest.mark.parametrize(
+    ("outcome", "coefs", "held_mean", "ate_mean"),
+    [
+        ("Z ~ 4*L", {"Intercept": 10.0}, 26.0, 4.0),
+        ("Z ~ W + 4*L", {"Intercept": 10.0, "W": 1.0}, 28.0, 4.0),
+        ("Z ~ L:W", {"Intercept": 10.0, "L:W": 4.0}, 42.0, 8.0),
+        (
+            "Z ~ L + L:W",
+            {"Intercept": 10.0, "L": 4.0, "L:W": 3.0},
+            50.0,
+            10.0,
+        ),
+    ],
+)
+def test_latent_reading_block_member_is_severed(
+    mock_pymc_sample, outcome, coefs, held_mean, ate_mean
+):
+    """A latent that reads a ``~~`` member is inlined with the observed column.
+
+    Replacing the outermost product that uses ``beta_L`` (``4*L`` or ``L:W``)
+    drops the coefficient or the other factor. Descendants must use the held
+    latent value itself. ``Y1`` is not the intervention, so a factual leak fails.
+    """
+    frame = pd.DataFrame({
+        "X": np.zeros(8),
+        "Y1": np.full(8, 1.5),
+        "Y2": np.zeros(8),
+        "W": np.full(8, 2.0),
+        "Z": np.zeros(8),
+    })
+    model = pathmc.model(
+        f"Y1 ~ X\nY2 ~ X\nY1 ~~ Y2\nL ~ Y1\n{outcome}",
+        data=frame,
+        latent=["L"],
+    )
+    model.fit(draws=4, tune=1, chains=1, random_seed=1, compute_log_likelihood=False)
+    _pin(model, {"beta_L": {"Intercept": 0.0, "Y1": 1.0}, "beta_Z": coefs})
+
+    held = model.do(set={"L": 4})
+    assert float(held.mean("L")) == pytest.approx(4.0)
+    assert float(held.mean("Z")) == pytest.approx(held_mean)
+    assert float(model.ate("Z", "L", values=(0, 1)).mean()) == pytest.approx(ate_mean)

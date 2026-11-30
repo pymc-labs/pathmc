@@ -1750,6 +1750,86 @@ def _ancestor_ids(node: Any, cache: dict[int, set[int]]) -> set[int]:
     return found
 
 
+def _block_member_ids(model: pm.Model, graph_info: GraphInfo) -> set[int]:
+    """Named tensors a ``~~`` member contributes to a structural equation."""
+    if not graph_info.residual_blocks:
+        return set()
+    members = set().union(*graph_info.residual_blocks)
+    found: set[int] = set()
+    for name in members:
+        for key in (name, f"mu_{name}"):
+            if key not in model.named_vars:
+                continue
+            node = model[key]
+            found.add(id(node))
+            found.add(id(_unwrap_view(node)))
+    return found
+
+
+def _same_op(left: Any, right: Any) -> bool:
+    left_op = left.owner.op
+    right_op = right.owner.op
+    if type(left_op) is not type(right_op):
+        return False
+    if str(getattr(left_op, "scalar_op", None)) != str(
+        getattr(right_op, "scalar_op", None)
+    ):
+        return False
+    return getattr(left_op, "new_order", None) == getattr(right_op, "new_order", None)
+
+
+def _constant_equal(left: Any, right: Any) -> bool:
+    from pytensor.graph.basic import Constant
+
+    if not isinstance(left, Constant) or not isinstance(right, Constant):
+        return False
+    try:
+        return bool(np.array_equal(np.asarray(left.data), np.asarray(right.data)))
+    except (TypeError, ValueError):
+        return False
+
+
+def _same_latent_expression(
+    structural: Any,
+    candidate: Any,
+    block_ids: set[int],
+    memo: dict[tuple[int, int], bool],
+) -> bool:
+    """Whether *candidate* is *structural* with ``~~`` parents observed.
+
+    Estimation inlines a latent that reads a block member using the observed
+    column, not ``mu_{member}``. The multiply that consumes that copy
+    (``4*L``, ``L:W``) is a different expression and must not match.
+    """
+    key = (id(structural), id(candidate))
+    cached = memo.get(key)
+    if cached is not None:
+        return cached
+    memo[key] = False
+    if id(structural) in block_ids or id(_unwrap_view(structural)) in block_ids:
+        memo[key] = True
+        return True
+    if structural is candidate:
+        memo[key] = True
+        return True
+    left = _unwrap_view(structural)
+    right = _unwrap_view(candidate)
+    if left.owner is None or right.owner is None:
+        matched = (
+            left.owner is None and right.owner is None and _constant_equal(left, right)
+        )
+        memo[key] = matched
+        return matched
+    if not _same_op(left, right) or len(left.owner.inputs) != len(right.owner.inputs):
+        return False
+    matched = all(
+        _same_latent_expression(inp, other, block_ids, memo)
+        for inp, other in zip(left.owner.inputs, right.owner.inputs, strict=True)
+    )
+    memo[key] = matched
+    return matched
+
+
 def _latent_predictor_nodes(
     model: pm.Model, graph_info: GraphInfo, var: str
 ) -> list[Any]:
@@ -1758,16 +1838,19 @@ def _latent_predictor_nodes(
     The compiler stores ``pm.Deterministic(f"mu_{var}", mu)`` and hands
     descendants the raw linear predictor, not that named node. ``pm.do``
     replaces only named variables, so an intervention on ``mu_{var}`` leaves
-    the predictor in every descendant.
+    the predictor in every descendant. A latent that reads a ``~~`` member
+    is inlined again with that member's observed column, so descendants do
+    not share ``mu_{var}`` either.
     """
     mu_name = f"mu_{var}"
     if mu_name not in model.named_vars or var in model.named_vars:
         return []
     structural = _unwrap_view(model[mu_name])
-    beta = model.named_vars.get(f"beta_{var}")
     found: list[Any] = []
     seen: set[int] = set()
     cache: dict[int, set[int]] = {}
+    block_ids = _block_member_ids(model, graph_info)
+    match_memo: dict[tuple[int, int], bool] = {}
 
     def add(node: Any) -> None:
         node = _unwrap_view(node)
@@ -1786,27 +1869,9 @@ def _latent_predictor_nodes(
         if id(structural) in _ancestor_ids(other_mu, cache):
             add(structural)
             continue
-        if beta is None:
-            continue
-        other_beta = model.named_vars.get(f"beta_{other}")
-        other_expr = _unwrap_view(other_mu)
-        candidates = []
-        for node in ancestors([other_mu]):
-            if node is other_mu or node is other_expr or node is beta:
-                continue
-            node_ids = _ancestor_ids(node, cache)
-            if id(beta) not in node_ids:
-                continue
-            if other_beta is not None and id(other_beta) in node_ids:
-                continue
-            candidates.append(node)
-        for node in candidates:
-            if any(
-                node is not candidate and id(node) in _ancestor_ids(candidate, cache)
-                for candidate in candidates
-            ):
-                continue
-            add(node)
+        for node in (other_mu, *ancestors([other_mu])):
+            if _same_latent_expression(structural, node, block_ids, match_memo):
+                add(node)
     return found
 
 
