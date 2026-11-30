@@ -2025,10 +2025,11 @@ def _reject_nan_predictors(
 ) -> None:
     """Raise if a purely-exogenous (predictor) column contains NaN/inf.
 
-    Outcome (endogenous, LHS) variables get first-class missing-data
-    support: ``_emit_free_rv``/``_compile_scan_panel`` wrap them in a
-    ``pm.Normal`` with a ``np.ma.masked_invalid`` observed array, so PyMC
-    marginalizes the missing positions correctly.
+    Outcome (endogenous, LHS) variables get missing-data support.
+    ``_emit_free_rv`` emits the requested family with a masked observed
+    array and returns the imputed variable, so a child equation conditions
+    on measured rows. ``_compile_scan_panel`` still wraps a sparse outcome
+    in ``pm.Normal``.
 
     Predictors have no equivalent handling. A NaN predictor is fed
     straight into a ``pm.Data`` node and from there into ``mu`` via plain
@@ -2097,9 +2098,41 @@ def _response_structural_mean(mu: Any, family: str) -> Any:
     return mu
 
 
-# ---------------------------------------------------------------------------
-# Helpers: likelihoods
-# ---------------------------------------------------------------------------
+# Families that can be emitted with a masked observation. An unknown family
+# must not fall through to Normal once any value is missing.
+_MASKABLE_FAMILIES = frozenset({
+    "gaussian",
+    "bernoulli",
+    "poisson",
+    "negbinomial",
+    "studentt",
+})
+_INTEGER_OBSERVED_FAMILIES = frozenset({"bernoulli", "poisson", "negbinomial"})
+
+
+def _observation_for_family(
+    var: str,
+    observed: np.ma.MaskedArray,
+    family: str,
+) -> np.ma.MaskedArray:
+    """Return a masked observation PyMC can impute for *family*.
+
+    Discrete families are integer-valued. Filling masked slots before the
+    cast avoids an undefined NaN-to-int conversion; the mask is what PyMC
+    imputes from.
+    """
+    if family not in _MASKABLE_FAMILIES:
+        raise ValueError(
+            f"Column '{var}' has missing values and family {family!r}, which "
+            "cannot be compiled as a masked likelihood. Use gaussian, "
+            "bernoulli, poisson, negbinomial, or studentt, or impute the "
+            f"missing '{var}' values before fitting."
+        )
+    if family not in _INTEGER_OBSERVED_FAMILIES:
+        return observed
+    filled = np.ma.filled(observed, 0)
+    codes = np.asarray(filled, dtype=int)
+    return np.ma.array(codes, mask=np.ma.getmaskarray(observed))
 
 
 def _emit_free_rv(
@@ -2116,9 +2149,11 @@ def _emit_free_rv(
     unless ``family="latent_normal"``, in which case they get a
     ``pm.Normal`` with process noise.
 
-    Sparse measurement variables (present in *sparse_data*) are emitted
-    as observed ``pm.Normal`` with a masked array so PyMC automatically
-    handles missing positions.
+    Measurement variables with missing values are emitted as the requested
+    family with a masked ``observed`` array. The returned tensor is the
+    imputed variable PyMC registers under *var* (observed where measured,
+    imputed only where missing), so downstream equations condition on it.
+    ``mu_{var}`` remains the structural mean.
 
     Returns the RV tensor so downstream equations can wire through it.
     """
@@ -2128,25 +2163,26 @@ def _emit_free_rv(
             return pm.Normal(var, mu=mu, sigma=sigma)
         return mu
 
+    observed_kw: dict[str, Any] = {}
     if sparse_data is not None and var in sparse_data:
-        sigma = _create_prior_var(priors, f"sigma_{var}")
-        pm.Normal(var, mu=mu, sigma=sigma, observed=sparse_data[var])
-        return mu
+        observed_kw["observed"] = _observation_for_family(var, sparse_data[var], family)
 
     if family == "bernoulli":
-        return pm.Bernoulli(var, logit_p=mu)
+        return pm.Bernoulli(var, logit_p=mu, **observed_kw)
     if family == "poisson":
-        return pm.Poisson(var, mu=pm.math.exp(mu))
+        return pm.Poisson(var, mu=pm.math.exp(mu), **observed_kw)
     if family == "negbinomial":
         alpha_disp = _create_prior_var(priors, f"alpha_disp_{var}")
-        return pm.NegativeBinomial(var, mu=pm.math.exp(mu), alpha=alpha_disp)
+        return pm.NegativeBinomial(
+            var, mu=pm.math.exp(mu), alpha=alpha_disp, **observed_kw
+        )
     if family == "studentt":
         sigma = _create_prior_var(priors, f"sigma_{var}")
         nu = _create_prior_var(priors, f"nu_{var}")
-        return pm.StudentT(var, nu=nu, mu=mu, sigma=sigma)
+        return pm.StudentT(var, nu=nu, mu=mu, sigma=sigma, **observed_kw)
 
     sigma = _create_prior_var(priors, f"sigma_{var}")
-    return pm.Normal(var, mu=mu, sigma=sigma)
+    return pm.Normal(var, mu=mu, sigma=sigma, **observed_kw)
 
 
 def _create_prior_var(priors: dict[str, Any] | None, name: str) -> Any:
