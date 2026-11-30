@@ -645,9 +645,11 @@ class TBFPC:
         1. **Unshielded colliders.** For each unshielded triple
            ``x -- z -- y`` (``x`` and ``y`` non-adjacent), orient
            ``x -> z <- y`` when ``z`` is absent from the recorded separating
-           set of ``x`` and ``y``. Triples centered on the target are
-           included: a collider into the outcome is not oriented until this
-           step.
+           set of ``x`` and ``y``. A side already directed into ``z`` — a
+           ``required_edges`` arrow, for example — still belongs to the
+           triple. Each still-undirected side is oriented inward before
+           Meek's rules run; ``orient`` leaves an existing arrow alone, so a
+           required arrow is never reversed.
         2. **Meek rules R1-R3.** Propagate the forced orientations to a
            fixpoint without creating a cycle or a new collider.
 
@@ -697,14 +699,17 @@ class TBFPC:
                     return True
             return False
 
-        undirected_neighbors: dict[str, set[str]] = {n: set() for n in nodes}
+        inward: dict[str, set[str]] = {n: set() for n in nodes}
         for u, v in self._adj_undirected:
-            undirected_neighbors[u].add(v)
-            undirected_neighbors[v].add(u)
+            inward[u].add(v)
+            inward[v].add(u)
+        for u, v in self._adj_directed:
+            # u → v can be a collider side at v; an arrow out of v cannot.
+            inward[v].add(u)
 
         colliders: set[tuple[str, str]] = set()
         for z in nodes:
-            for x, y in it.combinations(sorted(undirected_neighbors[z]), 2):
+            for x, y in it.combinations(sorted(inward[z]), 2):
                 if adjacent(x, y):
                     continue  # shielded triple
                 sep = self.sep_sets.get(self._key(x, y))

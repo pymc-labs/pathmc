@@ -661,6 +661,28 @@ def test_target_with_a_child_separates_drivers_and_orients_outward():
     assert pathmc.same_markov_equivalence_class(cdags[0], true)
 
 
+def test_required_collider_side_does_not_reverse_the_other_parent():
+    # A → Y is required, so that side is already directed when colliders are
+    # read. C must still point into Y: skipping the mixed triple lets Meek R1
+    # treat A → Y — C as a non-collider and orient Y → C.
+    model = _make(
+        target="Y",
+        target_edge_rule="any",
+        bf_thresh=1.0,
+        required_edges=[("A", "Y")],
+    )
+    model.fit(_mediator_with_child_df(), drivers=["A", "B", "C"])
+
+    assert model.get_directed_edges() == [("A", "Y"), ("C", "Y"), ("Y", "B")]
+    assert ("Y", "C") not in model.get_directed_edges()
+    assert model.get_undirected_edges() == []
+    cdags = model.get_all_cdags_from_cpdag()
+    assert cdags
+    true = "digraph { A -> Y; C -> Y; Y -> B; }"
+    assert pathmc.same_markov_equivalence_class(model.to_digraph(), true)
+    assert pathmc.same_markov_equivalence_class(cdags[0], true)
+
+
 def test_reversible_target_edge_stays_undirected_and_both_dags_are_enumerated():
     # Fork B → A ← C, B → Y. Compelled edges are only the collider into A.
     # B—Y is reversible: forcing it toward Y drops the other MEC member even
