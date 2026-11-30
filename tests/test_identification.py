@@ -440,17 +440,6 @@ class TestFrontdoorLatentRoles:
         assert f"The front-door criterion needs a {phrase}." in msg
         assert f"'{name}'" in msg
 
-    def test_all_three_latent_roles_are_named(self):
-        graph = build_graph(
-            parse_spec("X ~ Z\nM ~ X\nY ~ M"),
-            latent={"X", "M", "Y"},
-        )
-        ok, msg = frontdoor_identifiable(graph, "X", "M", "Y")
-        assert ok is False
-        assert "a measured treatment" in msg
-        assert "a measured mediator" in msg
-        assert "a measured outcome" in msg
-
     def test_unrelated_latent_does_not_block_measured_frontdoor(self):
         graph = build_graph(parse_spec("M ~ X\nY ~ M\nW ~ X"), latent={"W"})
         ok, msg = frontdoor_identifiable(graph, "X", "M", "Y")

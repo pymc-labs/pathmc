@@ -478,20 +478,6 @@ def is_identifiable(
     return _backdoor_separated(dag, treatment, outcome, canonical)
 
 
-def _latent_frontdoor_message(latent_roles: list[tuple[str, str]]) -> str:
-    """Explain that front-door identification needs those roles measured."""
-    needed = " and ".join(f"a measured {role}" for role, _name in latent_roles)
-    listed = " and ".join(f"'{name}'" for _role, name in latent_roles)
-    verb = "is" if len(latent_roles) == 1 else "are"
-    role_fix = latent_roles[0][0] if len(latent_roles) == 1 else "variable"
-    return (
-        f"The front-door criterion needs {needed}. "
-        f"{listed} {verb} latent, so the front-door functional is not "
-        f"estimable. Remove {listed} from latent= or choose a measured "
-        f"{role_fix}."
-    )
-
-
 def frontdoor_identifiable(
     graph_info: GraphInfo,
     treatment: str,
@@ -559,17 +545,24 @@ def frontdoor_identifiable(
             f"outcome='{outcome}'."
         )
 
-    latent_roles = [
-        (role, name)
-        for role, name in (
-            ("treatment", treatment),
-            ("mediator", mediator),
-            ("outcome", outcome),
+    if treatment in graph_info.latent:
+        return (
+            False,
+            f"The front-door criterion needs a measured treatment. "
+            f"'{treatment}' is latent. Choose a measured treatment.",
         )
-        if name in graph_info.latent
-    ]
-    if latent_roles:
-        return False, _latent_frontdoor_message(latent_roles)
+    if mediator in graph_info.latent:
+        return (
+            False,
+            f"The front-door criterion needs a measured mediator. "
+            f"'{mediator}' is latent. Choose a measured mediator.",
+        )
+    if outcome in graph_info.latent:
+        return (
+            False,
+            f"The front-door criterion needs a measured outcome. "
+            f"'{outcome}' is latent. Choose a measured outcome.",
+        )
 
     directed_paths = list(nx.all_simple_paths(dag, treatment, outcome))
     if not directed_paths:
