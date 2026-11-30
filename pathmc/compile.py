@@ -2534,14 +2534,15 @@ def _scan_observed_contemporaneous_parents(
     spec: Spec,
     families: dict[str, str],
     latent: set[str],
+    sparse_vars: set[str],
 ) -> set[str]:
-    """Return non-Gaussian endogenous vars read in the same timestep.
+    """Return endogenous vars a same-timestep child must read as observed.
 
-    A scan-compiled child must condition on an observed parent even when
-    nothing lags that parent. Lagged parents are already substituted by
-    the carry sequences; this set is the contemporaneous remainder
-    (Bernoulli/Poisson/NegativeBinomial draws, and Student-t structural
-    means) that would otherwise leak into a child's likelihood.
+    Lagged parents are already substituted by the carry sequences. This
+    set is the contemporaneous remainder: Bernoulli, Poisson, and
+    negative-binomial draws, Student-t structural means, and a Gaussian
+    parent that has any missing value. A complete Gaussian parent stays
+    on its structural mean.
     """
     nongauss = {"bernoulli", "poisson", "negbinomial", "studentt"}
     parents: set[str] = set()
@@ -2552,7 +2553,10 @@ def _scan_observed_contemporaneous_parents(
             for base_var in _scan_term_base_vars(term):
                 if base_var in latent:
                     continue
-                if families.get(base_var, "gaussian") in nongauss:
+                family = families.get(base_var, "gaussian")
+                if family in nongauss or (
+                    family == "gaussian" and base_var in sparse_vars
+                ):
                     parents.add(base_var)
     return parents
 
@@ -3252,23 +3256,10 @@ def _compile_scan_panel(
         lagged_observed_vars = set(stochastic_carry_vars) | set(discrete_carry_vars)
         # Contemporaneous parents are not in the lag carry. Estimation
         # still has to read the observed column, not an auxiliary draw or
-        # the parent's structural mean (issue #596). A Gaussian mediator
-        # with any NaN is outside the all-Gaussian carry switch, so it
-        # joins that set (issue #739).
-        sparse_gaussian_parents = {
-            base
-            for reg in spec.regressions
-            for term in reg.terms
-            if term.lag_of is None
-            for base in _scan_term_base_vars(term)
-            if base not in latent
-            and base in sparse_panel_data
-            and families.get(base, "gaussian") == "gaussian"
-        }
+        # the parent's structural mean (issue #596, issue #739).
         unlagged_observed_parents = sorted(
-            (
-                _scan_observed_contemporaneous_parents(spec, families, latent)
-                | sparse_gaussian_parents
+            _scan_observed_contemporaneous_parents(
+                spec, families, latent, set(sparse_panel_data)
             )
             - lagged_observed_vars
         )
@@ -3901,50 +3892,33 @@ def _compile_scan_panel(
                 pm.Deterministic(var, carry_all)
             elif var in block_outputs:
                 pm.Deterministic(var, block_outputs[var])
-            elif var in sparse_panel_data:
-                observed = _observation_for_family(var, sparse_panel_data[var], family)
+            else:
+                rv_kwargs: dict[str, Any]
+                if var in sparse_panel_data:
+                    rv_kwargs = {
+                        "observed": _observation_for_family(
+                            var, sparse_panel_data[var], family
+                        )
+                    }
+                else:
+                    rv_kwargs = {"shape": (n_times, n_units)}
                 if family == "bernoulli":
-                    pm.Bernoulli(var, p=mu_all, observed=observed)
+                    pm.Bernoulli(var, p=mu_all, **rv_kwargs)
                 elif family == "poisson":
-                    pm.Poisson(var, mu=mu_all, observed=observed)
+                    pm.Poisson(var, mu=mu_all, **rv_kwargs)
                 elif family == "negbinomial":
                     alpha_disp = scan_model[f"alpha_disp_{var}"]
-                    pm.NegativeBinomial(
-                        var, mu=mu_all, alpha=alpha_disp, observed=observed
-                    )
+                    pm.NegativeBinomial(var, mu=mu_all, alpha=alpha_disp, **rv_kwargs)
                 elif family == "studentt":
                     pm.StudentT(
                         var,
                         nu=scan_model[f"nu_{var}"],
                         mu=mu_all,
                         sigma=sigma_rvs[var],
-                        observed=observed,
+                        **rv_kwargs,
                     )
                 else:
-                    pm.Normal(
-                        var,
-                        mu=mu_all,
-                        sigma=sigma_rvs[var],
-                        observed=observed,
-                    )
-            elif family == "bernoulli":
-                pm.Bernoulli(var, p=mu_all, shape=(n_times, n_units))
-            elif family == "poisson":
-                pm.Poisson(var, mu=mu_all, shape=(n_times, n_units))
-            elif family == "negbinomial":
-                alpha_disp = scan_model[f"alpha_disp_{var}"]
-                pm.NegativeBinomial(
-                    var, mu=mu_all, alpha=alpha_disp, shape=(n_times, n_units)
-                )
-            elif family == "studentt":
-                sigma = sigma_rvs[var]
-                nu = scan_model[f"nu_{var}"]
-                pm.StudentT(
-                    var, nu=nu, mu=mu_all, sigma=sigma, shape=(n_times, n_units)
-                )
-            else:
-                sigma = sigma_rvs[var]
-                pm.Normal(var, mu=mu_all, sigma=sigma, shape=(n_times, n_units))
+                    pm.Normal(var, mu=mu_all, sigma=sigma_rvs[var], **rv_kwargs)
 
     scan_model._pathmc_panel_scan = PanelScanInfo(
         sort_idx=sort_idx,
