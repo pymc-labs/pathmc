@@ -230,8 +230,6 @@ def test_is_required_directional():
 
 def test_forbidden_edge_ci_independent_and_absent(synthetic_df):
     model = _make(target="Y", forbidden_edges=[("A", "Y")])
-    # _ci_independent short-circuits to True for forbidden pairs
-    assert model._ci_independent(synthetic_df, "A", "Y", []) is True
 
     model.fit(synthetic_df, drivers=DRIVERS)
     directed = model.get_directed_edges()
@@ -485,7 +483,7 @@ def test_ci_independent_log_space_handles_inf_bf10():
     df = (df - df.mean()) / df.std()
 
     model = _make(target="Y")
-    assert model._ci_independent(df, "X", "Y", []) is False
+    assert model._tested_independent(df, "X", "Y", []) is False
 
     result = model.test_results[("X", "Y", frozenset())]
     assert np.isinf(result["BF10"])

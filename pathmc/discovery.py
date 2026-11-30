@@ -463,19 +463,6 @@ class TBFPC:
 
         return bic_fn
 
-    def _ci_independent(
-        self, df: pd.DataFrame, x: str, y: str, cond: Sequence[str]
-    ) -> bool:
-        """Return ``True`` if ``x`` and ``y`` are treated as independent.
-
-        A forbidden pair returns ``True`` without a test. Callers that
-        record a separating set must not use that short-circuit; they call
-        :meth:`_tested_independent`.
-        """
-        if self._has_forbidden(x, y):
-            return True
-        return self._tested_independent(df, x, y, cond)
-
     def _tested_independent(
         self, df: pd.DataFrame, x: str, y: str, cond: Sequence[str]
     ) -> bool:
@@ -561,8 +548,8 @@ class TBFPC:
         A retained adjacency is recorded undirected. :meth:`_orient_cpdag`
         directs it only when a v-structure or a Meek rule compels that
         direction; ``required_edges`` is what forces a direction earlier.
-        A forbidden driver–target pair is omitted. Its separating set, if
-        any, is the first conditioning set a real test accepts.
+        A forbidden driver–target pair is omitted. A separating set is
+        stored only when a real test accepts it.
         """
         for xi in drivers:
             neighbor_sets = [d for d in drivers if d != xi]
@@ -572,27 +559,19 @@ class TBFPC:
                 for k in range(max_k + 1)
                 for S in it.combinations(neighbor_sets, k)
             ]
-            forbidden = self._has_forbidden(xi, self.target)
 
             if self.target_edge_rule == "any":
                 separated = self._record_first_separator(df, xi, self.target, all_sets)
                 self._retain_adjacency(xi, self.target, separated=separated)
 
             elif self.target_edge_rule == "conservative":
-                if forbidden:
-                    self._record_first_separator(df, xi, self.target, all_sets)
-                    self._remove_all(xi, self.target)
-                    continue
                 indep_all = True
                 for S in all_sets:
                     if not self._tested_independent(df, xi, self.target, S):
                         indep_all = False
                     else:
                         self._set_sep(xi, self.target, S)
-                if indep_all:
-                    self._remove_all(xi, self.target)
-                else:
-                    self._add_undirected(xi, self.target)
+                self._retain_adjacency(xi, self.target, separated=indep_all)
 
             elif self.target_edge_rule == "fullS":
                 full_set = (tuple(neighbor_sets),)
