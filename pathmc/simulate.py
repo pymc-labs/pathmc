@@ -1875,18 +1875,6 @@ def _latent_predictor_nodes(
     return found
 
 
-_PATHMC_MODEL_ATTRS = (
-    "_pathmc_basis_states",
-    "_pathmc_data_bases",
-    "_pathmc_block_joint_rvs",
-    "_pathmc_categorical_vars",
-    "_pathmc_noncentered",
-    "_pathmc_unclipped_log_rate",
-    "_pathmc_panel_scan",
-    "_pathmc_legacy_model",
-)
-
-
 def _sever_deterministic_latents(
     gen_model: pm.Model,
     graph_info: GraphInfo,
@@ -1894,9 +1882,8 @@ def _sever_deterministic_latents(
 ) -> pm.Model:
     """Replace unnamed latent predictors so descendants cannot recompute them.
 
-    Returns *gen_model* unchanged when every intervened latent is already a
-    named variable, or when a predictor is not in the cloned graph. The mean
-    walk still binds whatever node the cloned graph actually contains.
+    Returns *gen_model* unchanged when no intervened latent has an unnamed
+    predictor. Stochastic latents are named variables and stay on ``pm.do``.
     """
     pairs: list[tuple[Any, np.ndarray]] = []
     for var, arr in interventions.items():
@@ -1915,40 +1902,10 @@ def _sever_deterministic_latents(
     fgraph, memo = fgraph_from_model(gen_model, inlined_views=True)
     replacements = []
     for node, value in pairs:
-        cloned = memo.get(node)
-        if cloned is None:
-            return gen_model
+        cloned = memo[node]
         replacements.append((cloned, cloned.type.filter_variable(value)))
     toposort_replace(fgraph, tuple(replacements))
-    severed = model_from_fgraph(fgraph, mutate_fgraph=True)
-    for name in _PATHMC_MODEL_ATTRS:
-        if hasattr(gen_model, name):
-            setattr(severed, name, getattr(gen_model, name))
-    return severed
-
-
-def _bind_latent_intervention(
-    replacements: dict[Any, Any],
-    model: pm.Model,
-    graph_info: GraphInfo,
-    var: str,
-    arr: np.ndarray,
-) -> None:
-    """Lock a latent intervention against a later parent substitution.
-
-    The mean walk replaces upstream endogenous variables with their
-    structural means. If the latent predictor is still in a descendant,
-    that substitution recomputes the latent from its equation.
-    """
-    nodes: list[Any] = []
-    if var in model.named_vars:
-        nodes.append(model[var])
-    mu_name = f"mu_{var}"
-    if mu_name in model.named_vars:
-        nodes.append(model[mu_name])
-    nodes.extend(_latent_predictor_nodes(model, graph_info, var))
-    for node in nodes:
-        replacements[node] = pt.as_tensor_variable(arr).astype(node.dtype)
+    return model_from_fgraph(fgraph, mutate_fgraph=True)
 
 
 def run_do_pymc(
@@ -2083,6 +2040,7 @@ def run_do_pymc(
             ).items():
                 replacements[data_name] = columns.astype(gen_model[data_name].dtype)
 
+    source_model = gen_model
     gen_model = _sever_deterministic_latents(
         gen_model, graph_info, scaled_interventions
     )
@@ -2094,14 +2052,10 @@ def run_do_pymc(
         mean_det_names: dict[str, str] = {}
         expr_replacements: dict[Any, Any] = {}
         # Block members read the parent's structural mean, not its free RV.
-        # pm.do already replaced the RV, which non-block equations read.
+        # Severed latents are already constants. pm.do replaced named RVs,
+        # which non-block equations read.
         for var, arr in scaled_interventions.items():
-            if var in latent:
-                _bind_latent_intervention(
-                    expr_replacements, do_model, graph_info, var, arr
-                )
-                continue
-            if var in block_vars:
+            if var in latent or var in block_vars:
                 continue
             family = families.get(var, "")
             node_name = (
@@ -2223,7 +2177,7 @@ def run_do_pymc(
             "ignore", message="Could not extract data from symbolic observation"
         )
         ppc_kwargs = _residual_predictive_sample_kwargs(
-            gen_model, do_model, graph_info, set
+            source_model, do_model, graph_info, set
         )
         with do_model:
             ppc = pm.sample_posterior_predictive(
