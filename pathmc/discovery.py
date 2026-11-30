@@ -466,9 +466,23 @@ class TBFPC:
     def _ci_independent(
         self, df: pd.DataFrame, x: str, y: str, cond: Sequence[str]
     ) -> bool:
-        """Return ``True`` if ΔBIC indicates ``x ⟂ y | cond``."""
+        """Return ``True`` if ``x`` and ``y`` are treated as independent.
+
+        A forbidden pair returns ``True`` without a test. Callers that
+        record a separating set must not use that short-circuit; they call
+        :meth:`_tested_independent`.
+        """
         if self._has_forbidden(x, y):
             return True
+        return self._tested_independent(df, x, y, cond)
+
+    def _tested_independent(
+        self, df: pd.DataFrame, x: str, y: str, cond: Sequence[str]
+    ) -> bool:
+        """Return ``True`` if a ΔBIC test finds ``x ⟂ y | cond``.
+
+        A forbidden pair is tested. A required edge is forced dependent.
+        """
         if self._is_required(x, y) or self._is_required(y, x):
             self.test_results[(x, y, frozenset(cond))] = TestResult(
                 bic0=float("nan"),
@@ -516,12 +530,39 @@ class TBFPC:
 
         return independence
 
+    def _record_first_separator(
+        self,
+        df: pd.DataFrame,
+        x: str,
+        y: str,
+        sets: Sequence[Sequence[str]],
+    ) -> bool:
+        """Record the first set a real test accepts.
+
+        Returns ``True`` when one did. A forbidden pair that no tested set
+        separates leaves no separating set.
+        """
+        for S in sets:
+            if self._tested_independent(df, x, y, S):
+                self._set_sep(x, y, S)
+                return True
+        return False
+
+    def _retain_adjacency(self, x: str, y: str, *, separated: bool) -> None:
+        """Keep ``x—y`` only when no real test separated it and it is allowed."""
+        if separated or self._has_forbidden(x, y):
+            self._remove_all(x, y)
+        else:
+            self._add_undirected(x, y)
+
     def _test_target_edges(self, df: pd.DataFrame, drivers: Sequence[str]) -> None:
         """Phase 1: decide which drivers stay adjacent to the target.
 
         A retained adjacency is recorded undirected. :meth:`_orient_cpdag`
         directs it only when a v-structure or a Meek rule compels that
         direction; ``required_edges`` is what forces a direction earlier.
+        A forbidden driver–target pair is omitted. Its separating set, if
+        any, is the first conditioning set a real test accepts.
         """
         for xi in drivers:
             neighbor_sets = [d for d in drivers if d != xi]
@@ -531,6 +572,7 @@ class TBFPC:
                 for k in range(max_k + 1)
                 for S in it.combinations(neighbor_sets, k)
             ]
+            forbidden = self._has_forbidden(xi, self.target)
 
             if self.target_edge_rule == "any":
                 keep = True
@@ -545,9 +587,13 @@ class TBFPC:
                     self._remove_all(xi, self.target)
 
             elif self.target_edge_rule == "conservative":
+                if forbidden:
+                    self._record_first_separator(df, xi, self.target, all_sets)
+                    self._remove_all(xi, self.target)
+                    continue
                 indep_all = True
                 for S in all_sets:
-                    if not self._ci_independent(df, xi, self.target, S):
+                    if not self._tested_independent(df, xi, self.target, S):
                         indep_all = False
                     else:
                         self._set_sep(xi, self.target, S)
@@ -570,7 +616,8 @@ class TBFPC:
         Conditioning sets are drawn from the other drivers and the target,
         smallest first. The target is a candidate separator because it can
         d-separate two drivers; a collider-opening superset is not used when
-        a subset already separates.
+        a subset already separates. A forbidden pair is still omitted, but
+        its separating set is the first set this search actually accepts.
         """
         for xi, xj in it.combinations(drivers, 2):
             others = [d for d in drivers if d not in (xi, xj)]

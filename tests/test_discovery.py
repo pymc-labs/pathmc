@@ -645,6 +645,29 @@ def _reversible_fork_df() -> pd.DataFrame:
     return _strong_linear_df({"A": a, "B": b, "C": c, "Y": y})
 
 
+def _chain_with_sink_df(seed: int) -> pd.DataFrame:
+    """Standardized data from ``A → B → C``, ``B → Y``."""
+    rng = np.random.default_rng(seed)
+    n = 8000
+    coef, sd = 1.6, 0.3
+    a = rng.normal(size=n)
+    b = coef * a + rng.normal(scale=sd, size=n)
+    c = coef * b + rng.normal(scale=sd, size=n)
+    y = coef * b + rng.normal(scale=sd, size=n)
+    return _strong_linear_df({"A": a, "B": b, "C": c, "Y": y})
+
+
+def _collider_at_b_df() -> pd.DataFrame:
+    """Standardized data from the collider ``A → B ← C``."""
+    rng = np.random.default_rng(1)
+    n = 8000
+    coef, sd = 1.6, 0.3
+    a = rng.normal(size=n)
+    c = rng.normal(size=n)
+    b = coef * a + coef * c + rng.normal(scale=sd, size=n)
+    return _strong_linear_df({"A": a, "B": b, "C": c})
+
+
 def test_target_with_a_child_separates_drivers_and_orients_outward():
     # A → Y → B, C → Y. Given Y, A ⊥ B and C ⊥ B, so the driver skeleton must
     # drop those edges. The collider A → Y ← C plus Meek R1 compels Y → B;
@@ -699,3 +722,69 @@ def test_reversible_target_edge_stays_undirected_and_both_dags_are_enumerated():
     cpdag = model.to_digraph()
     for dag in cdags:
         assert pathmc.same_markov_equivalence_class(dag, cpdag)
+
+
+def test_forbidden_driver_edge_keeps_compelled_target_orientation():
+    # A → Y → B, C → Y, with A—B forbidden. The real separator is {Y}.
+    # Storing the forbidden short-circuit's untested empty set makes A—Y—B
+    # look like a collider and reverses the compelled Y → B.
+    model = _make(
+        target="Y",
+        target_edge_rule="any",
+        bf_thresh=1.0,
+        forbidden_edges=[("A", "B")],
+    )
+    model.fit(_mediator_with_child_df(), drivers=["A", "B", "C"])
+
+    assert model.get_directed_edges() == [("A", "Y"), ("C", "Y"), ("Y", "B")]
+    assert model.get_undirected_edges() == []
+    assert model.sep_sets[("A", "B")] == {"Y"}
+    true = "digraph { A -> Y; C -> Y; Y -> B; }"
+    assert pathmc.same_markov_equivalence_class(model.to_digraph(), true)
+
+
+@pytest.mark.parametrize("seed", [1, 2, 3, 7, 11])
+def test_forbidden_chain_nonedge_keeps_compelled_orientation(seed):
+    # A → B → C, B → Y. A → B is required and A—C is forbidden. The real
+    # separator is {B}. An untested empty separator orients the chain backward.
+    model = _make(
+        target="Y",
+        target_edge_rule="any",
+        bf_thresh=1.0,
+        required_edges=[("A", "B")],
+        forbidden_edges=[("A", "C")],
+    )
+    model.fit(_chain_with_sink_df(seed), drivers=["A", "B", "C"])
+
+    assert ("B", "C") in model.get_directed_edges()
+    assert ("C", "B") not in model.get_directed_edges()
+    assert ("B", "Y") in model.get_directed_edges()
+    assert ("A", "C") not in model.get_directed_edges()
+    assert ("C", "A") not in model.get_directed_edges()
+    assert model.sep_sets[("A", "C")] == {"B"}
+    true = "digraph { A -> B; B -> C; B -> Y; }"
+    assert pathmc.same_markov_equivalence_class(model.to_digraph(), true)
+
+
+def test_forbidden_nonedge_on_a_collider_still_orients_inward():
+    # A → B ← C, with A → B required and A—C forbidden. The empty set does
+    # separate A and C, and B is not in it. Skipping the forbidden pair in
+    # collider detection lets Meek R1 orient B → C.
+    model = _make(
+        target="B",
+        target_edge_rule="any",
+        bf_thresh=1.0,
+        required_edges=[("A", "B")],
+        forbidden_edges=[("A", "C")],
+    )
+    model.fit(_collider_at_b_df(), drivers=["A", "C"])
+
+    assert model.get_directed_edges() == [("A", "B"), ("C", "B")]
+    assert ("B", "C") not in model.get_directed_edges()
+    assert model.get_undirected_edges() == []
+    assert model.sep_sets[("A", "C")] == set()
+    tested = model.get_test_results("A", "C")
+    assert any(
+        r["independent"] and r["conditioning_set"] == [] and not r.get("forced")
+        for r in tested
+    )
