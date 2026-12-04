@@ -27,12 +27,14 @@ interventional simulation.
 Regressions are compiled in topological order. A residual-block member is
 not compiled until its endogenous parents exist, so a later member cannot
 fall back to a raw parent column. Discrete parents are registered on the
-response scale (``pathmc_resp_{var}``), not the link scale, so a block
-member's likelihood does not center on the linear predictor. The generative
-path emits a zero-mean joint, then realizes each member as its equation at
-realized parents plus its own residual slice. Downstream equations wire
-through those realized values, enabling PyMC-native do() interventions via
-graph surgery.
+response scale (``pathmc_resp_{var}``), not the link scale, for structural
+means and intervention propagation. Fitted residual-block joints use the
+realized predictor values, including observed and imputed endogenous parents,
+while their named ``mu_{var}`` deterministics retain structural means. The
+generative path emits a zero-mean joint, then realizes each member as its
+equation at realized parents plus its own residual slice. Downstream equations
+wire through those realized values, enabling PyMC-native do() interventions
+via graph surgery.
 
 Panel models with temporal dependencies (adstock transforms or lag
 terms) are compiled using ``pytensor.scan`` so that the generative model
@@ -947,7 +949,7 @@ def compile_to_pymc(
                 var_to_block_idx[v] = idx
         block_joint_rvs: set[str] = set()
         residual_joints: dict[int, Any] = {}
-        member_structural_mu: dict[int, dict[str, Any]] = {
+        member_likelihood_mu: dict[int, dict[str, Any]] = {
             i: {} for i in range(len(blocks))
         }
         endogenous_names = set(reg_by_lhs)
@@ -970,13 +972,15 @@ def compile_to_pymc(
                     data_vars,
                     endogenous_rvs,
                     structural_means,
-                    member_structural_mu[bidx],
+                    member_likelihood_mu[bidx],
                     transform_map,
                     transform_param_rvs,
                     panel_info,
                     priors,
                     categorical_bases,
                     categorical_coefficients,
+                    block_vars,
+                    sparse_data,
                     residual_joints.get(bidx),
                     generative=generative,
                     endogenous_names=endogenous_names,
@@ -1861,6 +1865,8 @@ def _compile_block_member(
     priors: dict[str, Any] | None,
     categorical_bases: dict[tuple[str, str], Any] | None,
     categorical_coefficients: dict[tuple[str, str], Any] | None,
+    all_block_vars: set[str],
+    sparse_data: dict[str, np.ma.MaskedArray],
     residual_joint: Any | None,
     *,
     generative: bool,
@@ -1872,7 +1878,8 @@ def _compile_block_member(
     to their structural means, never to a raw data column. On the generative
     path the named member is that equation evaluated at realized parents plus
     the member's own slice of a zero-mean joint. Estimation centers the
-    observed joint on the structural means.
+    observed joint on predictor values, using observed/imputed outcomes as
+    parents while preserving structural means for intervention paths.
 
     Returns the generative joint (existing or newly created) and the joint
     name when this call created it.
@@ -1910,7 +1917,9 @@ def _compile_block_member(
                 dims=f"{var}_predictors",
             )
 
-    def _mean(endogenous_map: dict[str, Any]) -> Any:
+    def _mean(
+        endogenous_map: dict[str, Any], *, observed_block_parents: bool = False
+    ) -> Any:
         resolver = _make_cross_sectional_resolver(
             data,
             data_vars,
@@ -1920,6 +1929,8 @@ def _compile_block_member(
             panel_info,
             lhs=var,
             priors=priors,
+            block_vars=all_block_vars,
+            prefer_observed_block_members=observed_block_parents,
             categorical_bases=categorical_bases,
             categorical_coefficients=categorical_coefficients,
         )
@@ -1927,8 +1938,6 @@ def _compile_block_member(
 
     mu_det = pm.Deterministic(f"mu_{var}", _mean(structural_means))
     structural_means[var] = mu_det
-    member_means[var] = mu_det
-
     block_sorted = sorted(block)
     joint = residual_joint
     created_name: str | None = None
@@ -1941,6 +1950,13 @@ def _compile_block_member(
         endogenous_rvs[var] = pm.Deterministic(var, realized)
     else:
         endogenous_rvs[var] = mu_det
+        estimation_parents = dict(endogenous_rvs)
+        for parent in _predictor_names_in_mu_spec(ms):
+            if parent in sparse_data:
+                # PyMC's sparse observed Normal exposes the realized
+                # observed/imputed vector under the outcome name.
+                estimation_parents[parent] = pm.modelcontext(None)[parent]
+        member_means[var] = _mean(estimation_parents, observed_block_parents=True)
         if set(member_means) == block:
             data_dict = {name: data[name].to_numpy() for name in block_sorted}
             LKJResidual().emit(
