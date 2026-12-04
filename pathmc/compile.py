@@ -1918,7 +1918,10 @@ def _compile_block_member(
             )
 
     def _mean(
-        endogenous_map: dict[str, Any], *, observed_block_parents: bool = False
+        endogenous_map: dict[str, Any],
+        *,
+        observed_block_parents: bool = False,
+        observed_blocks: set[str] | None = None,
     ) -> Any:
         resolver = _make_cross_sectional_resolver(
             data,
@@ -1929,7 +1932,7 @@ def _compile_block_member(
             panel_info,
             lhs=var,
             priors=priors,
-            block_vars=all_block_vars,
+            block_vars=(all_block_vars if observed_blocks is None else observed_blocks),
             prefer_observed_block_members=observed_block_parents,
             categorical_bases=categorical_bases,
             categorical_coefficients=categorical_coefficients,
@@ -1951,12 +1954,22 @@ def _compile_block_member(
     else:
         endogenous_rvs[var] = mu_det
         estimation_parents = dict(endogenous_rvs)
-        for parent in _predictor_names_in_mu_spec(ms):
-            if parent in sparse_data:
+        predictors = _predictor_names_in_mu_spec(ms)
+        incomplete_block_parents = {
+            parent
+            for parent in predictors
+            if parent in all_block_vars and parent in sparse_data
+        }
+        for parent in predictors:
+            if parent in sparse_data and parent not in all_block_vars:
                 # PyMC's sparse observed Normal exposes the realized
                 # observed/imputed vector under the outcome name.
                 estimation_parents[parent] = pm.modelcontext(None)[parent]
-        member_means[var] = _mean(estimation_parents, observed_block_parents=True)
+        member_means[var] = _mean(
+            estimation_parents,
+            observed_block_parents=True,
+            observed_blocks=all_block_vars - incomplete_block_parents,
+        )
         if set(member_means) == block:
             data_dict = {name: data[name].to_numpy() for name in block_sorted}
             LKJResidual().emit(

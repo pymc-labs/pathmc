@@ -245,6 +245,34 @@ class TestBlockMemberDualWiring:
         expected = -0.5 * np.sum(residual**2) - len(data) * np.log(2 * np.pi)
         assert actual == pytest.approx(expected)
 
+    def test_incomplete_upstream_block_parent_keeps_structural_fallback(self):
+        """Partial upstream blocks keep their prior structural-center behavior."""
+        data = pd.DataFrame({
+            "X": [0.0, 1.0, 2.0],
+            "A1": [2.0, np.nan, 3.0],
+            "A2": [0.2, 0.3, -0.1],
+            "B1": [0.1, 0.2, 0.3],
+            "B2": [-0.2, 0.4, -0.1],
+        })
+        model = pathmc.model(
+            "A1 ~ X\nA2 ~ X\nB1 ~ A1\nB2 ~ A1\nA1 ~~ A2\nB1 ~~ B2",
+            data=data,
+        ).pymc_model
+        point = model.initial_point()
+        point["beta_A1"] = np.array([0.0, 1.0])
+        point["beta_B1"] = np.array([0.0, 2.0])
+        likelihood = model.compile_logp(vars=[model["B1_B2_obs"]], sum=False)
+        actual = float(np.sum(likelihood(point)))
+
+        observed = data[["B1", "B2"]].to_numpy()
+        # Incomplete block parents keep the existing structural fallback for
+        # the entire predictor column; this task does not schedule joint-level
+        # imputations for an upstream residual block.
+        center = np.column_stack([2.0 * data["X"], np.zeros(len(data))])
+        residual = observed - center
+        expected = -0.5 * np.sum(residual**2) - len(data) * np.log(2 * np.pi)
+        assert actual == pytest.approx(expected)
+
     def test_interaction_with_block_member_uses_observed_in_likelihood(self, rng):
         """Interaction terms on block members also resolve via observed data."""
         from pytensor.graph.traversal import ancestors
