@@ -273,6 +273,41 @@ class TestBlockMemberDualWiring:
         expected = -0.5 * np.sum(residual**2) - len(data) * np.log(2 * np.pi)
         assert actual == pytest.approx(expected)
 
+    def test_prior_predictive_is_invariant_to_measured_upstream_block_values(self):
+        x = np.arange(3.0)
+
+        def prior_predictive(a: list[float]):
+            data = pd.DataFrame({
+                "X": x,
+                "A": a,
+                "C": [0.1, -0.2, 0.3],
+                "Y": [0.1, 0.2, 0.3],
+                "Z": [-0.1, 0.1, -0.2],
+            })
+            model = pathmc.model(
+                "A ~ 0 + 1*X\nC ~ 0 + 0*X\nY ~ 0 + 2*A\nZ ~ 0 + 0*A\nA ~~ C\nY ~~ Z",
+                data=data,
+            )
+            return model.sample_prior_predictive(
+                var_names=["Y_Z_obs"], draws=40, random_seed=8
+            )
+
+        original = prior_predictive([3.0, -4.0, 6.0])
+        changed = prior_predictive([10.0, 3.0, 13.0])
+
+        assert set(original.children) == set(changed.children)
+        assert {"prior", "prior_predictive", "observed_data"} <= set(original.children)
+        assert set(original.prior_predictive.data_vars) == {"Y_Z_obs"}
+        assert {"A_C_obs", "Y_Z_obs"} <= set(original.observed_data.data_vars)
+        np.testing.assert_array_equal(
+            original.prior_predictive["Y_Z_obs"].values,
+            changed.prior_predictive["Y_Z_obs"].values,
+        )
+        assert not np.array_equal(
+            original.observed_data["A_C_obs"].values,
+            changed.observed_data["A_C_obs"].values,
+        )
+
     def test_interaction_with_block_member_uses_observed_in_likelihood(self, rng):
         """Interaction terms on block members also resolve via observed data."""
         from pytensor.graph.traversal import ancestors

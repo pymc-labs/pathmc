@@ -611,6 +611,7 @@ def compile_to_pymc(
     priors: dict[str, Any] | None = None,
     *,
     generative: bool = False,
+    prior_predictive: bool = False,
     initial: Mapping[str, np.ndarray] | None = None,
     policy_plan: Any | None = None,
     policy_scaling: Any | None = None,
@@ -660,6 +661,10 @@ def compile_to_pymc(
         blocks emit a free joint RV so descendants read realized correlated
         noise. Estimation must leave this False so the observed MvNormal
         likelihood is unchanged.
+    prior_predictive : bool
+        When True, row-wise residual-block observations use structural centers
+        so their prior predictive draws do not depend on measured endogenous
+        outcomes. This mode is separate from both fitted and generative models.
 
     Returns
     -------
@@ -983,6 +988,7 @@ def compile_to_pymc(
                     sparse_data,
                     residual_joints.get(bidx),
                     generative=generative,
+                    prior_predictive=prior_predictive,
                     endogenous_names=endogenous_names,
                 )
                 if joint is not None:
@@ -1870,6 +1876,7 @@ def _compile_block_member(
     residual_joint: Any | None,
     *,
     generative: bool,
+    prior_predictive: bool,
     endogenous_names: set[str],
 ) -> tuple[Any | None, str | None]:
     """Compile one residual-block member after its endogenous parents exist.
@@ -1879,7 +1886,8 @@ def _compile_block_member(
     path the named member is that equation evaluated at realized parents plus
     the member's own slice of a zero-mean joint. Estimation centers the
     observed joint on predictor values, using observed/imputed outcomes as
-    parents while preserving structural means for intervention paths.
+    parents. Prior-predictive compilation uses structural centers so its draws
+    remain independent of measured endogenous outcomes.
 
     Returns the generative joint (existing or newly created) and the joint
     name when this call created it.
@@ -1953,23 +1961,26 @@ def _compile_block_member(
         endogenous_rvs[var] = pm.Deterministic(var, realized)
     else:
         endogenous_rvs[var] = mu_det
-        estimation_parents = dict(endogenous_rvs)
-        predictors = _predictor_names_in_mu_spec(ms)
-        incomplete_block_parents = {
-            parent
-            for parent in predictors
-            if parent in all_block_vars and parent in sparse_data
-        }
-        for parent in predictors:
-            if parent in sparse_data and parent not in all_block_vars:
-                # PyMC's sparse observed Normal exposes the realized
-                # observed/imputed vector under the outcome name.
-                estimation_parents[parent] = pm.modelcontext(None)[parent]
-        member_means[var] = _mean(
-            estimation_parents,
-            observed_block_parents=True,
-            observed_blocks=all_block_vars - incomplete_block_parents,
-        )
+        if prior_predictive:
+            member_means[var] = mu_det
+        else:
+            estimation_parents = dict(endogenous_rvs)
+            predictors = _predictor_names_in_mu_spec(ms)
+            incomplete_block_parents = {
+                parent
+                for parent in predictors
+                if parent in all_block_vars and parent in sparse_data
+            }
+            for parent in predictors:
+                if parent in sparse_data and parent not in all_block_vars:
+                    # PyMC's sparse observed Normal exposes the realized
+                    # observed/imputed vector under the outcome name.
+                    estimation_parents[parent] = pm.modelcontext(None)[parent]
+            member_means[var] = _mean(
+                estimation_parents,
+                observed_block_parents=True,
+                observed_blocks=all_block_vars - incomplete_block_parents,
+            )
         if set(member_means) == block:
             data_dict = {name: data[name].to_numpy() for name in block_sorted}
             LKJResidual().emit(
