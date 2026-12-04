@@ -110,11 +110,15 @@ class TBFPC:
 
     Target Edge Rules
     -----------------
-    Different rules govern how driver → target edges are retained:
+    Different rules govern which driver–target adjacencies are retained.
+    A retained adjacency is recorded undirected; orientation is deferred to
+    :meth:`fit`, which directs it only when a v-structure or a Meek rule
+    compels that direction. ``required_edges`` forces a direction from
+    background knowledge.
 
-    - ``"any"``: keep :math:`X \to Y` unless **any** conditioning set renders
+    - ``"any"``: keep the adjacency unless **any** conditioning set renders
       :math:`X \perp Y \mid S`.
-    - ``"conservative"``: keep :math:`X \to Y` if **at least one**
+    - ``"conservative"``: keep the adjacency if **at least one**
       conditioning set shows dependence.
     - ``"fullS"``: test only with the **full set** of other drivers as
       :math:`S`.
@@ -125,7 +129,9 @@ class TBFPC:
         Name of the outcome variable used to orient the search. Must be
         present in the data passed to :meth:`fit`.
     target_edge_rule : {"any", "conservative", "fullS"}
-        Rule controlling which driver → target edges are retained.
+        Rule controlling which driver–target adjacencies are retained.
+        Retained edges stay undirected until a v-structure or Meek rule
+        compels a direction.
     bf_thresh : float
         Positive Bayes-factor threshold for the conditional-independence
         tests.
@@ -136,8 +142,11 @@ class TBFPC:
         that is only separable by a larger conditioning set will not be
         separated, so its edge is retained. The ``"fullS"`` target rule
         ignores this and always conditions on the full set of other drivers.
-        It also controls the separating sets used by the v-structure
-        orientation, so an overly small value can leave colliders undetected.
+        The driver-skeleton pool is the other drivers plus the target,
+        searched smallest first, so the target can separate two drivers; a
+        cap of 0 never conditions on it. The cap also controls the separating
+        sets used by the v-structure orientation, so an overly small value can
+        leave colliders undetected.
     forbidden_edges : Sequence[tuple[str, str]] | None
         Node pairs that must never be connected in the learned graph
         (background knowledge / orientation constraints). Symmetric: an
@@ -454,12 +463,13 @@ class TBFPC:
 
         return bic_fn
 
-    def _ci_independent(
+    def _tested_independent(
         self, df: pd.DataFrame, x: str, y: str, cond: Sequence[str]
     ) -> bool:
-        """Return ``True`` if ΔBIC indicates ``x ⟂ y | cond``."""
-        if self._has_forbidden(x, y):
-            return True
+        """Return ``True`` if a ΔBIC test finds ``x ⟂ y | cond``.
+
+        A forbidden pair is tested. A required edge is forced dependent.
+        """
         if self._is_required(x, y) or self._is_required(y, x):
             self.test_results[(x, y, frozenset(cond))] = TestResult(
                 bic0=float("nan"),
@@ -507,8 +517,40 @@ class TBFPC:
 
         return independence
 
+    def _record_first_separator(
+        self,
+        df: pd.DataFrame,
+        x: str,
+        y: str,
+        sets: Sequence[Sequence[str]],
+    ) -> bool:
+        """Record the first set a real test accepts.
+
+        Returns ``True`` when one did. A forbidden pair that no tested set
+        separates leaves no separating set.
+        """
+        for S in sets:
+            if self._tested_independent(df, x, y, S):
+                self._set_sep(x, y, S)
+                return True
+        return False
+
+    def _retain_adjacency(self, x: str, y: str, *, separated: bool) -> None:
+        """Keep ``x—y`` only when no real test separated it and it is allowed."""
+        if separated or self._has_forbidden(x, y):
+            self._remove_all(x, y)
+        else:
+            self._add_undirected(x, y)
+
     def _test_target_edges(self, df: pd.DataFrame, drivers: Sequence[str]) -> None:
-        """Phase 1: test driver → target edges per ``target_edge_rule``."""
+        """Phase 1: decide which drivers stay adjacent to the target.
+
+        A retained adjacency is recorded undirected. :meth:`_orient_cpdag`
+        directs it only when a v-structure or a Meek rule compels that
+        direction; ``required_edges`` is what forces a direction earlier.
+        A forbidden driver–target pair is omitted. A separating set is
+        stored only when a real test accepts it.
+        """
         for xi in drivers:
             neighbor_sets = [d for d in drivers if d != xi]
             max_k = min(self.max_conditioning_set_size, len(neighbor_sets))
@@ -519,57 +561,42 @@ class TBFPC:
             ]
 
             if self.target_edge_rule == "any":
-                keep = True
-                for S in all_sets:
-                    if self._ci_independent(df, xi, self.target, S):
-                        self._set_sep(xi, self.target, S)
-                        keep = False
-                        break
-                if keep:
-                    self._add_directed(xi, self.target)
-                else:
-                    self._remove_all(xi, self.target)
+                separated = self._record_first_separator(df, xi, self.target, all_sets)
+                self._retain_adjacency(xi, self.target, separated=separated)
 
             elif self.target_edge_rule == "conservative":
                 indep_all = True
                 for S in all_sets:
-                    if not self._ci_independent(df, xi, self.target, S):
+                    if not self._tested_independent(df, xi, self.target, S):
                         indep_all = False
                     else:
                         self._set_sep(xi, self.target, S)
-                if indep_all:
-                    self._remove_all(xi, self.target)
-                else:
-                    self._add_directed(xi, self.target)
+                self._retain_adjacency(xi, self.target, separated=indep_all)
 
             elif self.target_edge_rule == "fullS":
-                S = tuple(neighbor_sets)
-                if self._ci_independent(df, xi, self.target, S):
-                    self._set_sep(xi, self.target, S)
-                    self._remove_all(xi, self.target)
-                else:
-                    self._add_directed(xi, self.target)
+                full_set = (tuple(neighbor_sets),)
+                separated = self._record_first_separator(df, xi, self.target, full_set)
+                self._retain_adjacency(xi, self.target, separated=separated)
 
     def _test_driver_skeleton(self, df: pd.DataFrame, drivers: Sequence[str]) -> None:
-        """Phase 2: build the undirected driver skeleton via pairwise CI tests."""
+        """Phase 2: build the undirected driver skeleton via pairwise CI tests.
+
+        Conditioning sets are drawn from the other drivers and the target,
+        smallest first. The target is a candidate separator because it can
+        d-separate two drivers; a collider-opening superset is not used when
+        a subset already separates. A forbidden pair is still omitted, but
+        its separating set is the first set this search actually accepts.
+        """
         for xi, xj in it.combinations(drivers, 2):
             others = [d for d in drivers if d not in (xi, xj)]
+            if self.target not in others and self.target not in (xi, xj):
+                others.append(self.target)
             max_k = min(self.max_conditioning_set_size, len(others))
-            dependent = True
-            sep_rec = False
-            for k in range(max_k + 1):
-                for S in it.combinations(others, k):
-                    if self._ci_independent(df, xi, xj, S):
-                        self._set_sep(xi, xj, S)
-                        dependent = False
-                        sep_rec = True
-                        break
-                if sep_rec:
-                    break
-            if dependent:
-                self._add_undirected(xi, xj)
-            else:
-                self._remove_all(xi, xj)
+            sets = [
+                tuple(S) for k in range(max_k + 1) for S in it.combinations(others, k)
+            ]
+            separated = self._record_first_separator(df, xi, xj, sets)
+            self._retain_adjacency(xi, xj, separated=separated)
 
     def fit(self, df: pd.DataFrame, drivers: Sequence[str]) -> TBFPC:
         """Fit the TBF-PC procedure to *df*.
@@ -613,28 +640,30 @@ class TBFPC:
         return self
 
     def _orient_cpdag(self) -> None:
-        """Turn the partially-directed result into a proper CPDAG.
+        """Turn the partially directed skeleton into a proper CPDAG.
 
-        After the skeleton phase every retained driver edge points into the
-        target and all driver--driver edges are undirected. This step orients
-        the edges whose direction is *compelled* (identical across every
-        member of the Markov equivalence class), exactly as the PC algorithm
-        does:
+        After the skeleton phase every retained adjacency is undirected,
+        except edges forced by ``required_edges``. This step orients the
+        edges whose direction is *compelled* (identical across every member
+        of the Markov equivalence class), exactly as the PC algorithm does:
 
-        1. **Unshielded colliders.** For each unshielded driver triple
+        1. **Unshielded colliders.** For each unshielded triple
            ``x -- z -- y`` (``x`` and ``y`` non-adjacent), orient
            ``x -> z <- y`` when ``z`` is absent from the recorded separating
-           set of ``x`` and ``y``. Colliders into the target are already
-           oriented by the target-first phase, so only driver--driver edges
-           are considered here.
+           set of ``x`` and ``y``. A side already directed into ``z`` — a
+           ``required_edges`` arrow, for example — still belongs to the
+           triple. Each still-undirected side is oriented inward before
+           Meek's rules run; ``orient`` leaves an existing arrow alone, so a
+           required arrow is never reversed.
         2. **Meek rules R1-R3.** Propagate the forced orientations to a
            fixpoint without creating a cycle or a new collider.
 
-        Genuinely reversible edges stay undirected, so the result may be a
-        single DAG or a multi-member CPDAG; :meth:`get_all_cdags_from_cpdag`
-        enumerates whichever class survives. The orientation relies on the
-        separating sets, so a too-small ``max_conditioning_set_size`` can
-        leave a collider undetected.
+        Genuinely reversible edges, including a driver–target edge that no
+        v-structure or Meek rule compels, stay undirected, so the result may
+        be a single DAG or a multi-member CPDAG;
+        :meth:`get_all_cdags_from_cpdag` enumerates whichever class survives.
+        The orientation relies on the separating sets, so a too-small
+        ``max_conditioning_set_size`` can leave a collider undetected.
         """
         nodes = set(self.nodes_)
 
@@ -675,14 +704,17 @@ class TBFPC:
                     return True
             return False
 
-        undirected_neighbors: dict[str, set[str]] = {n: set() for n in nodes}
+        inward: dict[str, set[str]] = {n: set() for n in nodes}
         for u, v in self._adj_undirected:
-            undirected_neighbors[u].add(v)
-            undirected_neighbors[v].add(u)
+            inward[u].add(v)
+            inward[v].add(u)
+        for u, v in self._adj_directed:
+            # u → v can be a collider side at v; an arrow out of v cannot.
+            inward[v].add(u)
 
         colliders: set[tuple[str, str]] = set()
         for z in nodes:
-            for x, y in it.combinations(sorted(undirected_neighbors[z]), 2):
+            for x, y in it.combinations(sorted(inward[z]), 2):
                 if adjacent(x, y):
                     continue  # shielded triple
                 sep = self.sep_sets.get(self._key(x, y))
