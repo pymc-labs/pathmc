@@ -494,6 +494,10 @@ def frontdoor_identifiable(
     3. All backdoor paths from *mediator* to *outcome* are blocked by
        conditioning on *treatment*.
 
+    The treatment, mediator, and outcome must also be measured. A latent
+    role makes the front-door functional inestimable even when those path
+    conditions hold.
+
     This function checks the criterion on the DAG as represented in
     *graph_info*. If the estimation spec includes adjustment variables
     that create edges absent from the true causal DAG (e.g. including
@@ -539,6 +543,25 @@ def frontdoor_identifiable(
             "Treatment, mediator, and outcome must be three distinct "
             f"variables. Got treatment='{treatment}', mediator='{mediator}', "
             f"outcome='{outcome}'."
+        )
+
+    if treatment in graph_info.latent:
+        return (
+            False,
+            f"The front-door criterion needs a measured treatment. "
+            f"'{treatment}' is latent. Choose a measured treatment.",
+        )
+    if mediator in graph_info.latent:
+        return (
+            False,
+            f"The front-door criterion needs a measured mediator. "
+            f"'{mediator}' is latent. Choose a measured mediator.",
+        )
+    if outcome in graph_info.latent:
+        return (
+            False,
+            f"The front-door criterion needs a measured outcome. "
+            f"'{outcome}' is latent. Choose a measured outcome.",
         )
 
     directed_paths = list(nx.all_simple_paths(dag, treatment, outcome))
