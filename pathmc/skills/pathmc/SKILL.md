@@ -250,6 +250,12 @@ The DSL is lavaan-inspired:
 - **Categorical outcomes, interactions, transforms, or panel models.**
   Only cross-sectional treatment / cell-means coding of predictors is
   supported.
+- **Quasi-experimental designs** where identification comes from the
+  study design rather than a DAG: difference-in-differences, synthetic
+  control, interrupted time series, regression discontinuity or kink,
+  and instrument-based designs. Point the user to
+  [CausalPy](https://github.com/pymc-labs/CausalPy) and its
+  choosing-causalpy-methods skill.
 - **Editing the compiled `pm.Model` object directly.** pathmc owns the
   graph; mutating it bypasses the introspection layer and breaks
   `do()` propagation. To customize, change the spec or pass `priors=`

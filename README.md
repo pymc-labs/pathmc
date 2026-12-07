@@ -99,6 +99,16 @@ The DSL mirrors lavaan: `~` defines a regression of an outcome on its parents, `
 
 Documentation, concepts, and worked examples are available at [pathmc.pymc-labs.com](https://pathmc.pymc-labs.com/). The user guide covers the Bayesian workflow, model specification, transforms, identification, estimation approaches (structural vs regression adjustment), predictions/comparisons/slopes, standardized effects, and panel data, alongside runnable examples from foundations through applied models and the interpret gallery.
 
+## Agent skill
+
+pathmc ships an [Agent Skills](https://agentskills.io) skill that teaches AI coding agents how to use the library. Install it into Claude Code, Codex, Cursor or another agent with the [skills CLI](https://github.com/vercel-labs/skills):
+
+```bash
+npx skills add pymc-labs/pathmc --skill pathmc
+```
+
+The skill also ships in the wheel at `pathmc/skills/pathmc/SKILL.md`, so `great-docs skill install pathmc` installs the copy that matches your installed pathmc version.
+
 ## Contributing
 
 Development setup, testing, and pull request guidance live in [CONTRIBUTING.md](https://github.com/pymc-labs/pathmc/blob/main/CONTRIBUTING.md).
