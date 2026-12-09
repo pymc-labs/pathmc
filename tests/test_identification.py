@@ -23,6 +23,7 @@ from pathmc.identify import (
     ConditionalIndependence,
     adjustment_sets,
     collider_warnings,
+    frontdoor_identifiable,
     implied_independences,
     is_identifiable,
     is_valid_adjustment_set,
@@ -409,3 +410,52 @@ def test_issue_594_latent_statement_does_not_drop_observable_violation():
     assert len(direct_table) == 1
     assert direct_table.iloc[0]["significant"]
     assert {direct_table.iloc[0]["x"], direct_table.iloc[0]["y"]} == {"A", "Y"}
+
+
+class TestFrontdoorLatentRoles:
+    """A latent treatment, mediator, or outcome is not front-door identified.
+
+    Path conditions can hold after ``latent=`` removes the mediator from
+    the data (issue #742). The front-door functional still needs those
+    three variables measured.
+    """
+
+    TEXTBOOK = "M ~ X\nY ~ M\nX ~~ Y"
+
+    def test_latent_mediator_is_not_identified(self):
+        model = pathmc.model(self.TEXTBOOK, latent=["M"])
+        ok, msg = model.frontdoor_identifiable("X", "M", "Y")
+        assert ok is False
+        assert "The front-door criterion needs a measured mediator." in msg
+        assert "'M'" in msg
+        assert model.is_identifiable("X", "Y") is False
+
+    def test_observed_mediator_stays_identified(self):
+        model = pathmc.model(self.TEXTBOOK)
+        ok, msg = model.frontdoor_identifiable("X", "M", "Y")
+        assert ok is True
+        assert msg == (
+            "Front-door criterion satisfied: the causal effect of 'X' on 'Y' "
+            "is identified through 'M'."
+        )
+
+    @pytest.mark.parametrize(
+        ("spec", "latent", "phrase", "name"),
+        [
+            ("X ~ Z\nM ~ X\nY ~ M", {"X"}, "measured treatment", "X"),
+            ("M ~ X\nY ~ M", {"Y"}, "measured outcome", "Y"),
+            ("M ~ X\nY ~ M\nX ~~ Y", {"M"}, "measured mediator", "M"),
+        ],
+    )
+    def test_each_latent_role_is_rejected(self, spec, latent, phrase, name):
+        graph = build_graph(parse_spec(spec), latent=latent)
+        ok, msg = frontdoor_identifiable(graph, "X", "M", "Y")
+        assert ok is False
+        assert f"The front-door criterion needs a {phrase}." in msg
+        assert f"'{name}'" in msg
+
+    def test_unrelated_latent_does_not_block_measured_frontdoor(self):
+        graph = build_graph(parse_spec("M ~ X\nY ~ M\nW ~ X"), latent={"W"})
+        ok, msg = frontdoor_identifiable(graph, "X", "M", "Y")
+        assert ok is True
+        assert "identified through 'M'" in msg
