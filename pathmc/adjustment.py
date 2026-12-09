@@ -35,7 +35,7 @@ from pathmc.identify import (
 )
 from pathmc.interpret import InterpretResult
 from pathmc.introspect import build_dag_viz
-from pathmc.parse import Spec, parse_spec
+from pathmc.parse import CategoricalCall, Spec, parse_spec
 from pathmc.priors import default_priors, merge_priors
 from pathmc.simulate import EstimandResult
 
@@ -168,11 +168,65 @@ def _select_adjustment_set(
     return frozenset(sets[0])
 
 
+def _explicit_parent_spec(parent: Any) -> Spec:
+    """Return the structural spec as written, before categorical inference.
+
+    Fitting attaches ``CategoricalCall`` objects to string columns. Those
+    inferred calls must not be copied into the reduced formula: a re-parse
+    already treats string columns as categorical. Integer codes do not, so
+    only an explicit ``C()`` in the original spec string is copied.
+    """
+    construction = getattr(parent, "_construction", None)
+    spec_string = construction.get("spec_string") if construction else None
+    if spec_string:
+        return parse_spec(spec_string)
+    return parent._spec
+
+
+def _categorical_calls(spec: Spec, outcome: str) -> dict[str, CategoricalCall]:
+    """Map confounder names to explicit ``C()`` calls, preferring *outcome*."""
+    chosen: dict[str, CategoricalCall] = {}
+    from_outcome: set[str] = set()
+    for reg in spec.regressions:
+        for term in reg.terms:
+            call = term.categorical
+            if call is None:
+                continue
+            name = call.variable
+            if reg.lhs == outcome:
+                chosen[name] = call
+                from_outcome.add(name)
+            elif name not in from_outcome and name not in chosen:
+                chosen[name] = call
+    return chosen
+
+
+def _render_categorical_call(call: CategoricalCall) -> str:
+    """Render a ``C()`` term, keeping only arguments the user set."""
+    parts = [call.variable]
+    if call.reference is not None:
+        parts.append(f"reference={call.reference!r}")
+    if call.prior != "independent":
+        parts.append(f"prior={call.prior!r}")
+    return f"C({', '.join(parts)})"
+
+
 def _default_formula(
-    outcome: str, treatment: str, adjustment_set: frozenset[str]
+    outcome: str,
+    treatment: str,
+    adjustment_set: frozenset[str],
+    parent_spec: Spec | None = None,
 ) -> str:
-    """Build the default reduced regression formula."""
-    predictors = [treatment] + sorted(adjustment_set)
+    """Build the default reduced regression formula.
+
+    Adjustment-set members declared with ``C()`` stay categorical. A bare
+    name is re-parsed as continuous when the column is integer-coded.
+    """
+    calls = _categorical_calls(parent_spec, outcome) if parent_spec is not None else {}
+    predictors = [treatment]
+    for name in sorted(adjustment_set):
+        call = calls.get(name)
+        predictors.append(_render_categorical_call(call) if call is not None else name)
     return f"{outcome} ~ " + " + ".join(predictors)
 
 
@@ -505,7 +559,12 @@ class AdjustmentModel:
             )
 
         if formula is None:
-            formula_str = _default_formula(outcome_name, treatment_name, selected_set)
+            formula_str = _default_formula(
+                outcome_name,
+                treatment_name,
+                selected_set,
+                _explicit_parent_spec(parent),
+            )
             reduced_spec = parse_spec(formula_str)
         else:
             formula_str = formula
