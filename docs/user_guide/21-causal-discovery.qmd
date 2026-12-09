@@ -47,7 +47,7 @@ model = TBFPC(target="Y", target_edge_rule="fullS")
 model.fit(df, drivers=["A", "B", "C", "D"])
 
 model.get_directed_edges()  # e.g. [("B", "Y"), ("C", "Y"), ("D", "Y")]
-model.get_undirected_edges()  # e.g. [("A", "B"), ("A", "C"), ("C", "D")]
+model.get_undirected_edges()  # e.g. [("A", "B"), ("A", "C")]
 print(model.summary())
 ```
 
@@ -61,11 +61,11 @@ The fitted model exposes its result several ways:
 | `to_digraph()` | The CPDAG as a DOT string (undirected edges drawn dashed; the target highlighted) |
 | `get_test_results(x, y)` | The per-conditioning-set ΔBIC diagnostics (`bic0`, `bic1`, `delta_bic`, `logBF10`, `BF10`, `independent`) for a pair |
 
-### Choosing how driver → target edges are kept
+### Choosing which driver–target adjacencies are kept
 
-`target_edge_rule` controls how aggressively a candidate driver is connected to the target:
+`target_edge_rule` controls how aggressively a candidate driver stays adjacent to the target. A retained adjacency is undirected until a v-structure or a Meek rule compels a direction.
 
-| Rule | Keeps `X → Y` when … |
+| Rule | Keeps the adjacency when … |
 |---|---|
 | `"any"` (default) | … no conditioning set makes `X ⟂ Y` |
 | `"conservative"` | … *at least one* conditioning set shows dependence |
