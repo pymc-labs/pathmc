@@ -55,22 +55,29 @@ check-merge: ## Validate a new branch against its target before publishing (BASE
 
 TEST_ENV = OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
 
+# One xdist worker per logical CPU; -n auto counts physical cores
+# instead (psutil is installed through the test extra), which can be
+# fewer than the runner's vCPUs. --dist loadfile keeps a file's
+# tests, and so its module fixtures, on one worker: loadscope or the
+# default load spread a file over workers, so each one rebuilds those
+# fixtures, and on a cold compile cache that is minutes per file.
+
 test-fast: ## Run fast tests, excluding slow MCMC tests and nightly Tier 5
-	$(TEST_ENV) $(UV_RUN) pytest -x -v -n auto --dist loadscope -m "not slow and not nightly"
+	$(TEST_ENV) $(UV_RUN) pytest -x -v -n logical --dist loadfile -m "not slow and not nightly"
 
 test: ## Run per-commit tests with coverage, including slow MCMC, excluding nightly Tier 5
-	$(TEST_ENV) $(UV_RUN) pytest -x -v -n auto --dist loadscope -m "not nightly" --cov=pathmc --cov-report=term-missing
+	$(TEST_ENV) $(UV_RUN) pytest -x -v -n logical --dist loadfile -m "not nightly" --cov=pathmc --cov-report=term-missing
 
 test-shard: ## Run one CI group of the per-commit selection (GROUP=1 SPLITS=4)
 # Shards record coverage and must not enforce the threshold; the combine job does.
 	@test -n "$(GROUP)" && test -n "$(SPLITS)" || { echo "Usage: make test-shard GROUP=1 SPLITS=4"; exit 1; }
-	$(TEST_ENV) $(UV_RUN) pytest -v -n auto --dist loadscope -m "not nightly" --cov=pathmc --cov-report=term-missing --cov-fail-under=0 --splits $(SPLITS) --group $(GROUP) --splitting-algorithm least_duration
+	$(TEST_ENV) $(UV_RUN) pytest -v -n logical --dist loadfile -m "not nightly" --cov=pathmc --cov-report=term-missing --cov-fail-under=0 --splits $(SPLITS) --group $(GROUP) --splitting-algorithm least_duration
 
 record-test-durations: ## Record per-commit timings for the CI split. No fail-fast.
-	$(TEST_ENV) $(UV_RUN) pytest -v -n auto --dist loadscope -m "not nightly" --cov=pathmc --cov-report=term-missing --store-durations --durations-path "$(or $(DURATIONS_PATH),fresh.test_durations)" --junitxml "$(or $(JUNIT_PATH),fresh-junit.xml)"
+	$(TEST_ENV) $(UV_RUN) pytest -v -n logical --dist loadfile -m "not nightly" --cov=pathmc --cov-report=term-missing --store-durations --durations-path "$(or $(DURATIONS_PATH),fresh.test_durations)" --junitxml "$(or $(JUNIT_PATH),fresh-junit.xml)"
 
 test-nightly: ## Run Tier 5 MCMC/SBC and the larger Hypothesis fuzz budget
-	$(TEST_ENV) $(UV_RUN) pytest -x -v -n auto --dist loadscope -m nightly
+	$(TEST_ENV) $(UV_RUN) pytest -x -v -n logical --dist loadfile -m nightly
 
 docs: jupyter-kernel ## Build the documentation site
 	JUPYTER_PATH=$(VENV_JUPYTER) uv run great-docs build
