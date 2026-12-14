@@ -90,6 +90,19 @@ def test_scalar_and_complete_time_schedule_have_same_graph():
     assert "[1." not in render_graph_description(scheduled).source
 
 
+def test_intervention_replaces_only_the_target_deterministic_equation():
+    spec = parse_spec("M ~ X\nN ~ X\nY ~ a*M + b*N")
+    info = build_graph(spec, latent={"M", "N"})
+    description = describe_do_graph(spec, info, {}, {"M": 1.0}, None)
+    src = render_graph_description(description).source
+    assert "externally set" in src
+    assert "X -> M" not in src
+    assert src.count("peripheries=2") == 1
+    assert "M -> Y [label=a]" in src
+    assert 'X -> N [label="" color="black:black"]' in src
+    assert "N -> Y [label=b style=dashed]" in src
+
+
 def test_snapshot_is_immutable_and_each_render_is_fresh():
     description = _description(SPEC, {"tv": 10.0})
     with pytest.raises(FrozenInstanceError):

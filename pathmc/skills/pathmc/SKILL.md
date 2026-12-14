@@ -278,6 +278,8 @@ m.optimal_adjustment_set("X", "Y")  # efficient O-set when supported
 m.is_identifiable("X", "Y")    # can we estimate the effect at all?
 ```
 
+In `m.graph()`, a double outline marks a deterministic mediator, double lines show its inputs and dashed arrows leave it ([Berrie et al., 2025](https://doi.org/10.1093/aje/kwae153)). A dashed border means latent. A single bold dashed border means stochastic latent (`latent_normal`). Check the time label for dashed lag edges. Keep PyMC's computational graph (`m.to_graphviz()`) separate.
+
 ### Standard fit-and-query workflow
 
 ```python

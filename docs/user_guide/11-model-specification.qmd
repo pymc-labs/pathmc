@@ -306,7 +306,7 @@ The DAG determines:
 - **Topological order**: the sequence in which variables can be computed, respecting parent → child dependencies.
 - **Exogenous vs endogenous**: variables with no parents in the DAG are exogenous (not modeled); variables with parents are endogenous (each gets a structural equation).
 
-Inspect the graph after fitting:
+Inspect the graph before or after fitting.
 
 ```python
 model = pathmc.model(spec, data=df)
@@ -317,24 +317,25 @@ model.graph()  # Returns a graphviz Digraph
 
 Some causal pathways pass through variables that are not directly observed. For example, upper-funnel advertising spend may drive sales through an unobserved *brand awareness* mediator.
 
-pathmc supports **latent deterministic mediators** — unobserved endogenous variables that are fully determined by their structural equation (no residual noise).
-The latent node has no data column, no residual variance, and no likelihood — it is a pure deterministic function of its parents.
+For fixed model parameters, the parents of a **deterministic mediator** determine its value exactly. In this example, the model gives brand awareness no residual noise of its own.
+
+Following [Berrie et al. (2025)](https://doi.org/10.1093/aje/kwae153), `model.graph()` draws a double outline around a deterministic variable, double lines on arrows entering it and dashes on arrows leaving it. A dashed border marks an unobserved variable. A stochastic latent variable (`latent_normal`) has a single bold dashed border because its equation includes process noise. These conventions apply to the causal DAG. `model.to_graphviz()` uses PyMC's computational graph notation.
 
 ```{dot}
 //| label: fig-latent-mediator
-//| fig-cap: "Latent mediator DAG. Brand awareness (dashed border) is unobserved — it mediates the effect of upper_spend on sales without contributing a likelihood term. The direct path upper_spend → sales and the indirect path upper_spend → brand_awareness → sales are both present."
+//| fig-cap: "Upper-funnel spend affects sales directly and through brand awareness. The double outline marks awareness as deterministic and the dashed border marks it as unobserved."
 //| fig-width: 5
 digraph {
   rankdir=LR
   node [shape=box, style="filled,rounded"]
 
   upper_spend [label="upper_spend", fillcolor="#c6dbef"]
-  brand [label="brand_awareness\n(latent)", style="dashed,filled,rounded", fillcolor="#f0f0f0"]
+  brand [label="brand_awareness\n(latent)", peripheries=2, style="dashed,filled,rounded", fillcolor="#f0f0f0"]
   sales [label="sales", fillcolor="#fcbba1"]
 
-  upper_spend -> brand [label=" φ"]
+  upper_spend -> brand [label=" φ", color="black:black"]
   upper_spend -> sales [label=" b₁"]
-  brand -> sales [label=" b₂"]
+  brand -> sales [label=" b₂", style=dashed]
 }
 ```
 
@@ -351,9 +352,9 @@ model = pathmc.model(
 )
 ```
 
-Latent mediators:
+Deterministic latent mediators:
 
 - Need no data column — they are unobserved by design.
 - Get a `pm.Deterministic` (no sigma, no likelihood) in the generative model.
 - Propagate correctly through `do()` — interventions on ancestors flow through the latent node.
-- Appear with dashed borders in `model.graph()` and are annotated `[deterministic]` in `model.equations()`.
+- Have double dashed borders in `model.graph()` and are annotated `[deterministic]` in `model.equations()`.

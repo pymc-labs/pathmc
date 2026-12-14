@@ -47,6 +47,7 @@ class GraphNode:
     shape: str
     style: str | None = None
     label: str | None = None
+    deterministic: bool = False
 
 
 @dataclass(frozen=True)
@@ -75,7 +76,9 @@ class GraphDescription:
         return replace(
             self,
             nodes=tuple(
-                replace(node, label=f"{node.name}\n(externally set)")
+                replace(
+                    node, label=f"{node.name}\n(externally set)", deterministic=False
+                )
                 if node.name in names
                 else node
                 for node in self.nodes
@@ -402,7 +405,7 @@ def build_dag_viz(
     families : dict[str, str] | None
         Per-variable distribution families. Stochastic latent nodes
         (``"latent_normal"``) are drawn with dashed + bold borders;
-        deterministic latent nodes use dashed borders only.
+        deterministic latent nodes use double dashed borders.
 
     Returns
     -------
@@ -426,8 +429,15 @@ def build_graph_description(
         if name in lag_nodes:
             continue
         if name in graph_info.latent:
-            style = "dashed,bold" if families.get(name) == "latent_normal" else "dashed"
-            nodes.append(GraphNode(name, "ellipse", style=style))
+            stochastic = families.get(name) == "latent_normal"
+            nodes.append(
+                GraphNode(
+                    name,
+                    "ellipse",
+                    style="dashed,bold" if stochastic else "dashed",
+                    deterministic=not stochastic,
+                )
+            )
         elif name in graph_info.endogenous:
             nodes.append(GraphNode(name, "ellipse"))
         else:
@@ -480,8 +490,11 @@ def render_graph_description(description: GraphDescription) -> graphviz.Digraph:
 
     dot = graphviz.Digraph(format="svg")
     dot.attr(rankdir="LR")
+    deterministic = {node.name for node in description.nodes if node.deterministic}
     for node in description.nodes:
         attrs = {"shape": node.shape}
+        if node.deterministic:
+            attrs["peripheries"] = "2"
         if node.style is not None:
             attrs["style"] = node.style
         if node.label is not None:
@@ -495,6 +508,13 @@ def render_graph_description(description: GraphDescription) -> graphviz.Digraph:
             attrs["style"] = edge.style
         if edge.direction is not None:
             attrs["dir"] = edge.direction
+        else:
+            # A Graphviz color list draws parallel strokes on a single edge.
+            # Between two deterministic nodes both conventions apply.
+            if edge.target in deterministic:
+                attrs["color"] = "black:black"
+            if edge.source in deterministic:
+                attrs["style"] = "dashed"
         dot.edge(edge.source, edge.target, **attrs)
 
     return dot
