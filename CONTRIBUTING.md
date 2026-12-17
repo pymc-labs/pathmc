@@ -37,11 +37,27 @@ The preferred workflow is to fork the repository, clone your fork locally, and d
 
 ### First pull requests
 
-This is the policy enforced by [`.github/workflows/first-pr-assignment.yml`](./.github/workflows/first-pr-assignment.yml). A pull request is a review obligation. We accept a first pull request for review when a maintainer has assigned that author to an issue in this repository that the pull request fixes. The check applies when the pull request API reports `author_association` as `FIRST_TIMER`, `FIRST_TIME_CONTRIBUTOR`, or `NONE`. A member token sees the first two values for a new author. The workflow token sees `NONE` for those authors, and it still sees `MEMBER`, `OWNER`, `COLLABORATOR`, or `CONTRIBUTOR` for everyone else. It does not flag those established roles, and it does not flag bot actors.
+This is the policy enforced by [`.github/workflows/first-pr-assignment.yml`](https://github.com/pymc-labs/pathmc/blob/main/.github/workflows/first-pr-assignment.yml). A pull request is a review obligation. We accept a first pull request for review when a maintainer has assigned that author to an issue in this repository that the pull request fixes. The check applies when the pull request API reports `author_association` as `FIRST_TIMER`, `FIRST_TIME_CONTRIBUTOR`, or `NONE`. A member token sees the first two values for a new author. The workflow token sees `NONE` for those authors, and it still sees `MEMBER`, `OWNER`, `COLLABORATOR`, or `CONTRIBUTOR` for everyone else. It does not flag those established roles, and it does not flag bot actors.
 
 Commenting "I will take this" is not an assignment. Opening an issue and a pull request together is not an assignment. The pull request must name the issue with a closing keyword, for example `Fixes #123`, in the description or a commit message. A bare `#123` does not close the issue. A link to another repository does not count. The assignee match ignores case.
 
 The automatic check adds a `spam?` label and one policy comment. That label is a triage flag, not a rejection. A maintainer removes it by hand. Re-running the workflow does not post a second comment. The workflow does not close the pull request.
+
+### GitHub Actions event policy for pull_request_target
+
+Since 2 December 2026 GitHub blocks the `pull_request_target` event by default in public repositories that have no Actions event policy ([GitHub docs](https://docs.github.com/en/actions/reference/security/securely-using-pull_request_target#default-policy-for-pull_request_target)). A blocked run ends as `startup_failure` with no jobs, and `gh run view` blames the workflow file even though the file is fine. `first-pr-assignment.yml`, `pr-closing-issue-labels.yml`, and `welcome.yml` need this event because they label and comment on pull requests from forks, which the read-only `pull_request` token cannot do. None of them checks out or runs pull request code.
+
+The policy that allows them is kept in [`.github/actions-policies/pull-request-target.json`](https://github.com/pymc-labs/pathmc/blob/main/.github/actions-policies/pull-request-target.json). GitHub does not read this file. A repository admin applies it under Settings > Actions > Policies, or with:
+
+```bash
+gh api -X POST -H "X-GitHub-Api-Version: 2026-03-10" repos/pymc-labs/pathmc/actions/policies --input .github/actions-policies/pull-request-target.json
+```
+
+To change an existing policy, send `PUT repos/pymc-labs/pathmc/actions/policies/<policy id>` with the fields to change ([REST docs](https://docs.github.com/en/rest/actions/policies)).
+
+An event policy is an allowlist for the workflows it targets, so keep it scoped to these files by path and list every event they use: `welcome.yml` also runs on `issues`. A policy that targets every workflow and allows only `pull_request_target` would block the `pull_request` and `push` runs of CI. Organization and repository policies add to each other's restrictions, so a repository policy cannot loosen an organization one.
+
+`tests/test_actions_event_policy.py` checks that the JSON file targets exactly the workflows that use `pull_request_target` and allows every event they use. When a workflow starts or stops using the event, or adds another trigger, update the JSON file in the same pull request and have an admin apply the change after it merges.
 
 ## Local development steps
 
