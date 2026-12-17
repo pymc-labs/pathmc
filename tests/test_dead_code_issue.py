@@ -21,6 +21,8 @@ sys.path.insert(0, str(Path(__file__).parents[1] / "scripts"))
 
 from dead_code_issue import (  # noqa: E402
     FAILURE_MARKER,
+    GENERATED_END,
+    GENERATED_START,
     REVIEW_MARKER,
     _markdown,
     main,
@@ -131,7 +133,7 @@ def test_pr1_report_json_creates_issue_through_mocked_github():
     assert "_get_fold_data" in gh.calls[-1][2]
 
 
-def test_actual_pr1_scanner_json_drives_mocked_issue_lifecycle(tmp_path, monkeypatch):
+def test_actual_pr1_scanner_json_drives_cli_issue_lifecycle(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     roots = tuple(Path(name) for name in ("pathmc", "tests", "scripts", "benchmarks"))
     for root in roots:
@@ -139,11 +141,21 @@ def test_actual_pr1_scanner_json_drives_mocked_issue_lifecycle(tmp_path, monkeyp
     source = roots[0] / "module.py"
     source.write_text("def _possibly_unused():\n    return 1\n")
     report_json = json.dumps(build_report("a" * 40, roots=roots))
+    (tmp_path / "dead-code-report.json").write_text(report_json)
+    summary = tmp_path / "summary.md"
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "schedule")
+    monkeypatch.setenv("GITHUB_SERVER_URL", "https://github.com")
+    monkeypatch.setenv("GITHUB_REPOSITORY", "pymc-labs/pathmc")
+    monkeypatch.setenv("GITHUB_RUN_ID", "55")
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
+    monkeypatch.setenv("GITHUB_SHA", "a" * 40)
+    monkeypatch.setattr("sys.argv", ["dead_code_issue.py"])
     saved = json.loads(report_json)
     assert saved["roots"] == ["pathmc", "tests", "scripts", "benchmarks"]
     assert len(saved["candidates"]) == 1
     gh = MockGitHub()
-    update(saved, False, False, "run", gh, lambda _: None)
+    monkeypatch.setattr("dead_code_issue.GitHub", lambda _: gh)
+    assert main() == 0
     created = gh.calls[-1][2]
     prior = issue(
         "Renamed title",
@@ -152,7 +164,8 @@ def test_actual_pr1_scanner_json_drives_mocked_issue_lifecycle(tmp_path, monkeyp
         number=9,
     )
     gh = MockGitHub([prior])
-    update(json.loads(report_json), False, False, "run", gh, lambda _: None)
+    monkeypatch.setattr("dead_code_issue.GitHub", lambda _: gh)
+    assert main() == 0
     assert not any(call[0] in {"edit", "create"} for call in gh.calls)
 
 
@@ -242,6 +255,24 @@ def test_markdown_preserves_human_notes_before_generated_section():
     assert body.count(REVIEW_MARKER) == 1
 
 
+def test_markdown_preserves_indented_human_text_exactly():
+    before = "```text\n    keep this indentation\n```\n"
+    after = "\n```text\n    keep this too\n```\n"
+    previous = issue(
+        "Weekly dead-code review",
+        REVIEW_MARKER
+        + "\n"
+        + before
+        + GENERATED_START
+        + "\n<!-- candidates-json:[] -->\n"
+        + GENERATED_END
+        + after,
+    )
+    body = _markdown(report(candidates=[candidate()]), "run", previous)
+    assert before in body
+    assert body.endswith(after)
+
+
 def test_repeated_update_keeps_single_review_marker():
     prior = issue(
         "Weekly dead-code review",
@@ -253,7 +284,14 @@ def test_repeated_update_keeps_single_review_marker():
     assert body.count(REVIEW_MARKER) == 1
 
 
-@pytest.mark.parametrize("malformed", ["[]", '{"schema_version": 1}'])
+@pytest.mark.parametrize(
+    "malformed",
+    [
+        "[]",
+        '{"schema_version": 1}',
+        '{"schema_version":1,"revision":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","roots":["pathmc","tests","scripts","benchmarks"],"scanned_file_count":1,"candidates":[],"full_scan":[{"path":"pathmc/foo.py","line":1,"name":"unused","kind":"variable","confidence":"100"}]}',
+    ],
+)
 def test_malformed_report_opens_failure_issue_without_touching_review(
     tmp_path, monkeypatch, malformed
 ):

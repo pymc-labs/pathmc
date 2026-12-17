@@ -72,9 +72,9 @@ def _markdown(
             old = {}
     added, removed = current.keys() - old.keys(), old.keys() - current.keys()
     previous_body = previous.get("body", "") if previous else ""
-    prefix = previous_body.split(GENERATED_START, 1)[0].strip()
-    human_notes = (
-        previous_body.split(GENERATED_END, 1)[-1].strip()
+    prefix = previous_body.split(GENERATED_START, 1)[0]
+    suffix = (
+        previous_body.split(GENERATED_END, 1)[1]
         if GENERATED_END in previous_body
         else ""
     )
@@ -111,7 +111,7 @@ def _markdown(
     else:
         lines.append("No review candidates.")
     if prefix:
-        lines[:1] = [prefix, ""]
+        lines[:1] = [prefix]
     lines.extend([
         "",
         "### Full scan",
@@ -121,7 +121,7 @@ def _markdown(
         f"<!-- candidates-json:{json.dumps(candidates, sort_keys=True)} -->",
         GENERATED_END,
     ])
-    return "\n".join([*lines, *(["", human_notes] if human_notes else [])])
+    return "\n".join(lines) + suffix
 
 
 class GitHub:
@@ -210,6 +210,8 @@ def update(
 def _validate_report(
     report: dict[str, Any], expected_revision: str | None = None
 ) -> None:
+    if not isinstance(report, dict):
+        raise ValueError("Invalid dead-code report shape")
     if (
         report.get("schema_version") != 1
         or not isinstance(report.get("revision"), str)
@@ -220,7 +222,7 @@ def _validate_report(
         raise ValueError("Report revision does not match workflow revision")
     if (
         report.get("roots") != ["pathmc", "tests", "scripts", "benchmarks"]
-        or not isinstance(report.get("scanned_file_count"), int)
+        or type(report.get("scanned_file_count")) is not int
         or report["scanned_file_count"] <= 0
     ):
         raise ValueError("Invalid or incomplete scan")
@@ -233,6 +235,13 @@ def _validate_report(
     if any(
         not isinstance(item, dict)
         or not {"path", "line", "name", "kind", "confidence"} <= item.keys()
+        or not isinstance(item.get("path"), str)
+        or type(item.get("line")) is not int
+        or item["line"] <= 0
+        or not isinstance(item.get("name"), str)
+        or not isinstance(item.get("kind"), str)
+        or type(item.get("confidence")) is not int
+        or not 0 <= item["confidence"] <= 100
         for item in findings
     ):
         raise ValueError("Malformed full scan findings")
@@ -269,6 +278,13 @@ def _validate_report(
             }
             <= candidate.keys()
             or not isinstance(candidate["line"], int)
+            or type(candidate.get("line")) is not int
+            or type(candidate.get("confidence")) is not int
+            or not isinstance(candidate.get("path"), str)
+            or not isinstance(candidate.get("symbol"), str)
+            or not isinstance(candidate.get("kind"), str)
+            or not isinstance(candidate.get("scope"), str)
+            or not isinstance(candidate.get("url"), str)
         ):
             raise ValueError("Malformed candidate")
         if candidate["id"] in ids:
