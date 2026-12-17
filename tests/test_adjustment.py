@@ -704,6 +704,97 @@ class TestPriorInheritance:
         assert "kappa_Y" not in overridden
 
 
+def _integer_region_fork(n: int = 8000, seed: int = 0) -> pd.DataFrame:
+    """Fork where region codes are not linear in the confounding shift."""
+    rng = np.random.default_rng(seed)
+    region = rng.integers(1, 4, size=n)
+    shift = np.array([0.0, 3.0, 0.2])[region - 1]
+    x = 0.8 * shift + rng.normal(scale=0.5, size=n)
+    y = 0.4 * x + shift + rng.normal(scale=0.5, size=n)
+    return pd.DataFrame({"region": region, "X": x, "Y": y})
+
+
+def _ols_slope(design: pd.DataFrame, y: np.ndarray, column: str) -> float:
+    beta = np.linalg.lstsq(design.to_numpy(), y, rcond=None)[0]
+    return float(beta[list(design.columns).index(column)])
+
+
+class TestIntegerCategoricalAdjustment:
+    """Integer codes declared with C() must stay factors in the reduced formula."""
+
+    def test_default_formula_keeps_outcome_categorical_call(self):
+        df = _integer_region_fork()
+        model = pathmc.model(
+            "X ~ C(region, reference=3)\nY ~ X + C(region, reference=1)",
+            data=df,
+        )
+        adjusted = model.adjustment_model("X -> Y")
+
+        assert adjusted.adjustment_set == frozenset({"region"})
+        assert adjusted.formula == "Y ~ X + C(region, reference=1)"
+        design = pd.DataFrame(adjusted.outcome_model.design("Y"))
+        assert "region" not in design.columns
+        assert {"region[T.2]", "region[T.3]"} <= set(design.columns)
+        slope = _ols_slope(design, df["Y"].to_numpy(), "X")
+        naive = _ols_slope(
+            pd.DataFrame({"Intercept": 1.0, "X": df["X"]}),
+            df["Y"].to_numpy(),
+            "X",
+        )
+        assert abs(slope - 0.4) < 0.05
+        assert abs(naive - slope) > 0.3
+
+    def test_outcome_prior_and_reference_win_over_other_equations(self):
+        df = _integer_region_fork(n=200)
+        model = pathmc.model(
+            "X ~ C(region, reference=3)\n"
+            "Y ~ X + C(region, reference=1, prior='hierarchical')",
+            data=df,
+        )
+        adjusted = model.adjustment_model("X -> Y")
+        assert (
+            adjusted.formula == "Y ~ X + C(region, reference=1, prior='hierarchical')"
+        )
+        columns = set(pd.DataFrame(adjusted.outcome_model.design("Y")).columns)
+        assert "region" not in columns
+        assert any(str(col).startswith("region[") for col in columns)
+
+    def test_categorical_call_copied_when_outcome_omits_confounder(self):
+        df = _integer_region_fork(n=400)
+        # region -> X and region -> M -> Y, so region is a backdoor confounder
+        # without appearing in the outcome equation.
+        model = pathmc.model(
+            "X ~ C(region, reference=2)\nM ~ C(region, reference=2)\nY ~ X + M",
+            data=df.assign(M=df["region"]),
+        )
+        adjusted = model.adjustment_model("X -> Y", adjustment_set={"region"})
+        assert adjusted.formula == "Y ~ X + C(region, reference=2)"
+
+    def test_custom_formula_with_c_is_unchanged(self):
+        df = _integer_region_fork(n=400)
+        model = pathmc.model(
+            "X ~ C(region, reference=1)\nY ~ X + C(region, reference=1)",
+            data=df,
+        )
+        custom = "Y ~ X + C(region, reference=3)"
+        adjusted = model.adjustment_model("X -> Y", formula=custom)
+        assert adjusted.formula == custom
+
+    def test_integer_confounder_without_c_stays_continuous(self):
+        rng = np.random.default_rng(0)
+        n = 200
+        z = rng.integers(0, 5, size=n)
+        x = 0.7 * z + rng.normal(scale=0.5, size=n)
+        y = 0.4 * x + 0.3 * z + rng.normal(scale=0.5, size=n)
+        df = pd.DataFrame({"X": x, "Z": z, "Y": y})
+        model = pathmc.model("X ~ Z\nY ~ X + Z", data=df)
+        adjusted = model.adjustment_model("X -> Y")
+        assert adjusted.formula == "Y ~ X + Z"
+        design = pd.DataFrame(adjusted.outcome_model.design("Y"))
+        assert "Z" in design.columns
+        assert not any(str(col).startswith("Z[") for col in design.columns)
+
+
 class TestInnerModelTypes:
     def test_inner_is_pathmodel_with_pymc_model(self, rng):
         df = _fork_df(rng)
