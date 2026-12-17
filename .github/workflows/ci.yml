@@ -101,8 +101,10 @@ jobs:
         run: |
           mkdir -p coverage-data
           start=$(date +%s)
-          make test-shard GROUP="$GROUP" SPLITS="$SPLITS"
-          rc=$?
+          # Capture the exit code before the step's bash -e aborts, so a
+          # failed shard still reports its true duration in the summary
+          rc=0
+          make test-shard GROUP="$GROUP" SPLITS="$SPLITS" || rc=$?
           echo $(( $(date +%s) - start )) > /tmp/shard-seconds
           exit $rc
       - name: Report PyTensor compile delta
@@ -146,7 +148,10 @@ jobs:
   # covers the whole suite.
   combine_pytensor_cache:
     needs: test-shard
-    if: ${{ !cancelled() }}
+    # On docs-only PRs every shard is skipped, so there is nothing to
+    # combine; running anyway fails both legs (no slices, empty hash)
+    # and shows a red X next to the skipped required check
+    if: ${{ !cancelled() && needs.test-shard.result != 'skipped' }}
     runs-on: ubuntu-latest
     permissions:
       actions: write
@@ -166,12 +171,12 @@ jobs:
         run: |
           # Each slice ships the toolchain hash its shard computed
           # post-install, so combine keys on what the shards actually
-          # ran, not on its own (absent) environment
-          shopt -s nullglob
-          for t in parts/*/pytensor-cache.tgz; do
+          # ran, not on its own (absent) environment. Find by name,
+          # not parts/*/: download-artifact extracts a lone artifact
+          # straight into parts/ with no intermediate directory
+          while IFS= read -r -d '' t; do
             tar xzf "$t" toolchain-hash.txt && break
-          done
-          shopt -u nullglob
+          done < <(find parts -name pytensor-cache.tgz -print0)
           H=$(head -1 toolchain-hash.txt)
           echo "toolchain hash: $H"
           echo "hash=$H" >> "$GITHUB_OUTPUT"
@@ -186,13 +191,12 @@ jobs:
         run: |
           # Archives store members as .pytensor/..., so extract at the
           # workspace root; -C .pytensor would nest at .pytensor/.pytensor
-          # and publish an entry PyTensor never reads
+          # and publish an entry PyTensor never reads. Find by name, not
+          # parts/*/: a lone artifact extracts straight into parts/
           mkdir -p .pytensor
-          shopt -s nullglob
-          for t in parts/*/pytensor-cache.tgz; do
+          while IFS= read -r -d '' t; do
             tar xzf "$t"
-          done
-          shopt -u nullglob
+          done < <(find parts -name pytensor-cache.tgz -print0)
           count=$(ls -A .pytensor | wc -l | tr -d ' ')
           nbc=$(ls .pytensor/numba/*.nbc 2>/dev/null | wc -l | tr -d ' ')
           echo "union: ${count} entries, ${nbc} numba objects"
@@ -208,7 +212,9 @@ jobs:
           key: pytensor-compiled-${{ runner.os }}-py${{ matrix.python-version }}-${{ steps.toolchain.outputs.hash }}-${{ github.run_id }}
       # Sweeps every entry under the os + interpreter prefix, older
       # toolchain hashes included: after a bump the old entry holds
-      # objects no fresh install runs, so keeping it is dead weight
+      # objects no fresh install runs, so keeping it is dead weight.
+      # Scoped to main so a second workflow saving under this prefix
+      # on another ref can never lose its entry
       - name: Delete superseded cache entries
         if: github.event_name == 'push'
         env:
@@ -218,6 +224,7 @@ jobs:
         run: |
           gh cache list \
             --key "$KEY_PREFIX" \
+            --ref refs/heads/main \
             --json key -R "$GITHUB_REPOSITORY" --limit 100 \
             | jq -r --arg keep "$KEEP_KEY" '.[].key | select(. != $keep)' \
             | xargs -r -n1 gh cache delete -R "$GITHUB_REPOSITORY" \
