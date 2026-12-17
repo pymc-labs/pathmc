@@ -156,6 +156,15 @@ def test_actual_pr1_scanner_json_drives_mocked_issue_lifecycle(tmp_path, monkeyp
     assert not any(call[0] in {"edit", "create"} for call in gh.calls)
 
 
+def test_workflow_uses_matching_artifact_and_pathmc_dependency_group():
+    workflow = Path(".github/workflows/dead-code.yml").read_text()
+    artifact = "dead-code-report-${{ github.run_id }}-${{ github.run_attempt }}"
+    assert workflow.count(f"name: {artifact}") == 2
+    assert "uv sync --locked --group dev" in workflow
+    assert "--extra dev" not in workflow
+    assert "--summary-only" in workflow
+
+
 def test_repeated_candidates_and_line_movement_leave_issue_untouched():
     prior = issue(
         "Weekly dead-code review",

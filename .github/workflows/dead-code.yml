@@ -30,7 +30,7 @@ jobs:
         with:
           python-version: "3.12"
       - name: Sync locked dependencies
-        run: uv sync --locked --extra dev
+        run: uv sync --locked --group dev
       - name: Scan source
         id: scan
         run: uv run --no-sync python scripts/dead_code_report.py --revision "$GITHUB_SHA" --format json > dead-code-report.json
