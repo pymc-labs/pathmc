@@ -20,7 +20,7 @@ REFREEZE_QMD_PAGES := $(shell find docs/examples docs/user_guide -name '*.qmd' |
 # COMMANDS                                                                      #
 #################################################################################
 
-.PHONY: setup lint check_lint check check-pr check-merge dead-code test-fast test test-shard record-test-durations test-nightly jupyter-kernel docs freeze-page refreeze-docs cleandocs build check-build release-patch release-minor release-major release-publish help
+.PHONY: setup lint check_lint check check-pr check-merge dead-code check-doc-calls test-fast test test-shard record-test-durations test-nightly jupyter-kernel docs freeze-page refreeze-docs cleandocs build check-build release-patch release-minor release-major release-publish help
 
 setup: ## Set up the complete development environment (uv)
 	uv sync --all-extras
@@ -55,6 +55,9 @@ check-merge: ## Validate a new branch against its target before publishing (BASE
 
 dead-code: ## Print the full Vulture scan and scoped review candidates
 	$(UV_RUN) python scripts/dead_code_report.py --revision "$$(git rev-parse HEAD)"
+
+check-doc-calls: ## Check API call arguments in executable Quarto Python chunks
+	$(UV_RUN) python scripts/check_doc_calls.py
 
 TEST_ENV = OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
 
