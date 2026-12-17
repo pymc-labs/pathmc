@@ -291,19 +291,19 @@ A skills assessment (`M_obs`) provides a noisy measurement of skill for a subset
 
 ```{dot}
 //| label: fig-latent-dag
-//| fig-cap: "Training (X) builds latent skill (M, dashed border), which drives productivity (Y). Sparse skills assessments (M_obs) anchor the latent scale."
+//| fig-cap: "Training (X) determines latent skill (M, double dashed border) in this model. Skill influences productivity (Y) and the sparse assessments (M_obs) that anchor the latent scale."
 //| fig-width: 5
 digraph {
   rankdir=LR
   node [shape=box, style=rounded]
   X [label="training"]
-  M [label="skill\n(latent)", style="rounded,dashed"]
+  M [label="skill\n(latent)", style="rounded,dashed", peripheries=2]
   Y [label="productivity"]
   M_obs [label="assessment\n(sparse)"]
-  X -> M [label="a"]
-  M -> Y [label="b"]
+  X -> M [label="a", color="black:black"]
+  M -> Y [label="b", style=dashed]
   X -> Y [label="c"]
-  M -> M_obs [label="σ_meas"]
+  M -> M_obs [label="σ_meas", style=dashed]
 }
 ```
 

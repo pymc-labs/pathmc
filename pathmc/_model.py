@@ -856,7 +856,12 @@ class PathModel:
 
         Works before sampling. Exogenous nodes are drawn as boxes,
         endogenous nodes as ellipses. Latent nodes get dashed borders
-        (bold for stochastic latent). Labeled coefficients appear on edges.
+        (bold for stochastic latents). Labeled coefficients appear on edges.
+
+        Following Berrie et al. (2025, https://doi.org/10.1093/aje/kwae153),
+        a double outline marks a deterministic mediator. Double lines enter
+        it from the variables that determine its value. Dashed arrows leave
+        it. Lagged edges also use dashes and carry a time label.
         """
         return build_dag_viz(self._spec, self._graph_info, families=self._families)
 

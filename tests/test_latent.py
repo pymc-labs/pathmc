@@ -124,6 +124,28 @@ class TestLatentIntrospection:
         src = dot.source
         assert "M" in src
 
+    def test_deterministic_chain_preserves_paths_and_labels(self):
+        model = pathmc.model("M ~ a*X + b*Z\nN ~ M\nY ~ c*N + d*X", latent=["M", "N"])
+        src = model.graph().source
+        assert src.count("peripheries=2") == 2
+        for name in ("M", "N"):
+            assert f"{name} [peripheries=2 shape=ellipse style=dashed]" in src
+        assert 'X -> M [label=a color="black:black"]' in src
+        assert 'Z -> M [label=b color="black:black"]' in src
+        assert 'M -> N [label="" color="black:black" style=dashed]' in src
+        assert "N -> Y [label=c style=dashed]" in src
+        assert "X -> Y [label=d]" in src
+        assert src.count(" -> ") == 5
+
+    def test_stochastic_latent_retains_ordinary_edges(self):
+        model = pathmc.model(
+            "M ~ X\nY ~ M", latent=["M"], families={"M": "latent_normal"}
+        )
+        src = model.graph().source
+        assert 'M [shape=ellipse style="dashed,bold"]' in src
+        assert 'X -> M [label=""]' in src
+        assert 'M -> Y [label=""]' in src
+
     def test_priors_skip_sigma_for_latent(self, latent_model):
         priors = latent_model.priors()
         text = str(priors)

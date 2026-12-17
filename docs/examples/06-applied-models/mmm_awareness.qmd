@@ -49,16 +49,16 @@ Because awareness is **unobserved**, the model infers its trajectory from the sa
 
 ```{dot}
 //| label: fig-dag-deterministic
-//| fig-cap: "Brand awareness DAG. Upper-funnel spend builds awareness (a) and has a small direct effect on sales (c). Awareness persists via AR(1) dynamics (ρ) and drives sales (b). Lower-funnel spend affects sales directly (d)."
+//| fig-cap: "Upper-funnel spend (a) and previous awareness (ρ) determine current awareness (double outline). Awareness influences sales (b). Both upper-funnel (c) and lower-funnel (d) spend also affect sales directly."
 //| fig-width: 6
 digraph {
   rankdir=LR
   node [shape=box, style=rounded]
 
-  upper_funnel -> awareness [label="a"]
-  awareness -> "lag(awareness)" [style=dashed, dir=back]
-  "lag(awareness)" -> awareness [label="ρ"]
-  awareness -> sales [label="b"]
+  awareness [peripheries=2, style="rounded,dashed"]
+  upper_funnel -> awareness [label="a", color="black:black"]
+  "lag(awareness)" -> awareness [label="ρ", color="black:black", style=dashed]
+  awareness -> sales [label="b", style=dashed]
   upper_funnel -> sales [label="c"]
   lower_funnel -> sales [label="d"]
 }
