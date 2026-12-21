@@ -111,9 +111,13 @@ pd.concat(
 The standardised stability (`b`) falls from about 0.66 to about 0.57 once the shared measurement error is modelled. lavaan gives the same two values at its ML estimates. The direct effect of socioeconomic status on 1971 alienation (`c`) grows a little in magnitude, because the stability path carries less of the 1967 effect forward.
 
 ```{python}
-#| label: fig-stability
-#| fig-cap: "Standardised structural paths, with and without autocorrelated measurement errors (posterior mean ± 2 SD)."
-paths = {"a": "ses → alien67", "b": "alien67 → alien71 (stability)", "c": "ses → alien71"}
+# | label: fig-stability
+# | fig-cap: "Standardised structural paths, with and without autocorrelated measurement errors (posterior mean ± 2 SD)."
+paths = {
+    "a": "ses → alien67",
+    "b": "alien67 → alien71 (stability)",
+    "c": "ses → alien71",
+}
 fig, ax = plt.subplots(figsize=(7, 3))
 for offset, (m, label) in zip(
     [-0.12, 0.12], [(plain, "plain"), (wheaton, "autocorrelated errors")]

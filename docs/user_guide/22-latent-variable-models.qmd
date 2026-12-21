@@ -122,10 +122,10 @@ The posterior reports the familiar parameters (`beta_x2`, `sigma_visual`, `chol_
 
 ```python
 report = m.sem_report()
-report                        # HTML in a notebook, text in a terminal
-report.to_latex(caption="Three-factor CFA", label="tab:cfa")   # booktabs
+report  # HTML in a notebook, text in a terminal
+report.to_latex(caption="Three-factor CFA", label="tab:cfa")  # booktabs
 report.to_markdown()
-report.to_frame()             # the tidy parameter table
+report.to_frame()  # the tidy parameter table
 ```
 
 Pass `diagnostics=False` to drop the r-hat and ESS columns, `decimals=` to set the precision, and `hdi_prob=` for another interval.
@@ -168,8 +168,8 @@ To compare models, use LOO on the marginal likelihood. `fit()` returns the poste
 Factors are nodes of the DAG like any other, so `do()` and its wrappers take them as treatments and outcomes:
 
 ```python
-m.ate("dem65", "ind60", values=(0, 1))         # total effect of industrialisation
-m.do(set={"dem60": 1.0}, kind="predictive")    # every indicator under the intervention
+m.ate("dem65", "ind60", values=(0, 1))  # total effect of industrialisation
+m.do(set={"dem60": 1.0}, kind="predictive")  # every indicator under the intervention
 ```
 
 The average treatment effect of a unit shift equals the corresponding entry of `total_effects()`.

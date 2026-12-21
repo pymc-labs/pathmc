@@ -82,7 +82,9 @@ fit_bollen
 The PPP rises to about one half, so the realised data no longer stand out from the replicates. The comparison is the same as lavaan's: a chi-square of 38.1 on 35 degrees of freedom (p = 0.33) with the correlated errors, against 72.5 on 41 (p = 0.002) without them. Leave-one-out cross-validation on the marginal likelihood points the same way:
 
 ```{python}
-az.compare({"plain": idata_plain, "correlated errors": idata_bollen}, var_name="sem_obs")
+az.compare(
+    {"plain": idata_plain, "correlated errors": idata_bollen}, var_name="sem_obs"
+)
 ```
 
 The LOO difference is about 10 with a standard error of about 6, a modest gap with only 75 countries. The posterior SRMR barely moves between the models, because in a sample this small it is dominated by parameter uncertainty (see [Latent Variable Models](/user-guide/latent-variable-models.html)). The PPP gives the clearest verdict.
@@ -114,18 +116,17 @@ bollen.effects_summary().round(3)
 
 ```{python}
 totals = bollen.total_effects()
-pd.DataFrame(
-    {
-        "total effect of ind60": totals.sel(cause="ind60")
-        .mean(("chain", "draw"))
-        .to_series(),
-    }
-).loc[["dem60", "dem65", "y5", "y6", "y7", "y8"]].round(3)
+pd.DataFrame({
+    "total effect of ind60": totals
+    .sel(cause="ind60")
+    .mean(("chain", "draw"))
+    .to_series(),
+}).loc[["dem60", "dem65", "y5", "y6", "y7", "y8"]].round(3)
 ```
 
 ```{python}
-#| label: fig-effects
-#| fig-cap: "Posterior of the direct, indirect and total effects of industrialisation (1960) on democracy (1965), in units of the press-freedom rating that anchors dem65."
+# | label: fig-effects
+# | fig-cap: "Posterior of the direct, indirect and total effects of industrialisation (1960) on democracy (1965), in units of the press-freedom rating that anchors dem65."
 total = totals.sel(outcome="dem65", cause="ind60").to_numpy().reshape(-1)
 beta = idata_bollen.posterior["beta_dem65"]
 direct = beta.sel(dem65_predictors="ind60").to_numpy().reshape(-1)
