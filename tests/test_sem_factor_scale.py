@@ -25,6 +25,7 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 import pytensor
+import pytensor.tensor as pt
 import pytest
 
 import pathmc
@@ -42,9 +43,14 @@ def _frame(n: int = 60, seed: int = 0) -> pd.DataFrame:
     x = rng.normal(size=n)
     g = 0.6 * f + 0.3 * x + rng.normal(scale=0.7, size=n)
     cols = {"x": x}
-    for k, (y, eta) in enumerate(
-        [("y1", f), ("y2", f), ("y3", f), ("y4", g), ("y5", g), ("y6", g)]
-    ):
+    for k, (y, eta) in enumerate([
+        ("y1", f),
+        ("y2", f),
+        ("y3", f),
+        ("y4", g),
+        ("y5", g),
+        ("y6", g),
+    ]):
         cols[y] = 1.0 + (1.0, 0.8, 1.2)[k % 3] * eta + rng.normal(scale=0.5, size=n)
     return pd.DataFrame(cols)
 
@@ -61,14 +67,26 @@ def _evaluate(pmodel, values: dict[str, np.ndarray], names: list[str]) -> dict:
 
 
 def _logp(pmodel, values: dict[str, np.ndarray]) -> float:
-    outs = pmodel.replace_rvs_by_values(
-        [pmodel.logp(vars=pmodel.observed_RVs, jacobian=False)]
-    )
-    fn = pytensor.function(pmodel.value_vars, outs, on_unused_input="ignore")
-    point = {
-        pmodel.rvs_to_values[rv].name: values[rv.name] for rv in pmodel.free_RVs
-    }
-    return float(fn(*[point[v.name] for v in pmodel.value_vars])[0])
+    """Observed log density with the free RVs set to *values*."""
+    logp = pmodel.compile_logp(vars=pmodel.observed_RVs, jacobian=False)
+    point = {}
+    for rv in pmodel.free_RVs:
+        value = np.asarray(values[rv.name], dtype=float)
+        transform = pmodel.rvs_to_transforms.get(rv)
+        if transform is not None:
+            value = transform.forward(pt.as_tensor(value), *rv.owner.inputs).eval()
+        point[pmodel.rvs_to_values[rv].name] = value
+    return float(logp(point))
+
+
+def _block_members(name: str) -> list[str]:
+    """Factors of a ``chol_{members}_raw`` or ``{members}_joint`` name."""
+    core = name.removeprefix("chol_").removesuffix("_raw").removesuffix("_joint")
+    return core.split("_")
+
+
+def _packed_size(length: int) -> int:
+    return int((np.sqrt(8 * length + 1) - 1) / 2)
 
 
 def _random_raw(pmodel, seed: int) -> dict[str, np.ndarray]:
@@ -81,6 +99,10 @@ def _random_raw(pmodel, seed: int) -> dict[str, np.ndarray]:
             draw = np.abs(draw) + 0.3
         if rv.name.startswith("lambda_marker_"):
             draw = np.abs(draw) + 0.5
+        if rv.name.startswith("chol_") and rv.name.endswith("_raw"):
+            k = _packed_size(draw.size)
+            a = rng.normal(size=(k, k))
+            draw = np.linalg.cholesky(a @ a.T + k * np.eye(k))[np.tril_indices(k)]
         values[rv.name] = draw
     return values
 
@@ -102,6 +124,26 @@ def _reflect(pmodel, values: dict[str, np.ndarray], factor: str) -> dict:
         out[name] = out[name] * flip
     if f"{factor}_z" in out:
         out[f"{factor}_z"] = -out[f"{factor}_z"]
+    for name in list(out):
+        if name.startswith("chol_") and name.endswith("_raw"):
+            members = _block_members(name)
+            if factor not in members:
+                continue
+            k = len(members)
+            chol = np.zeros((k, k))
+            chol[np.tril_indices(k)] = out[name]
+            flip = np.ones(k)
+            flip[members.index(factor)] = -1.0
+            cov = flip[:, None] * (chol @ chol.T) * flip[None, :]
+            out[name] = np.linalg.cholesky(cov)[np.tril_indices(k)]
+        elif name.endswith("_joint") and factor in _block_members(name):
+            out[name][..., _block_members(name).index(factor)] *= -1.0
+    if "rescov_load_b_raw" in out:
+        # The first loading stays positive; the pair's covariance flips
+        # through the second.
+        pairs = [tuple(p.split(" ~~ ")) for p in pmodel.coords["rescov_pairs"]]
+        flip = np.array([-1.0 if factor in pair else 1.0 for pair in pairs])
+        out["rescov_load_b_raw"] = out["rescov_load_b_raw"] * flip
     return out
 
 
@@ -128,6 +170,55 @@ def test_reflected_mode_reports_the_same_values(formulation, identification, fac
     assert not np.allclose(
         values[f"lambda_marker_{factor}_raw"], mirror[f"lambda_marker_{factor}_raw"]
     )
+    np.testing.assert_allclose(_logp(pmodel, mirror), _logp(pmodel, values))
+    before = _evaluate(pmodel, values, reported)
+    after = _evaluate(pmodel, mirror, reported)
+    for name in reported:
+        np.testing.assert_allclose(after[name], before[name], err_msg=name)
+
+
+BLOCKS = """
+F1 =~ y1 + y2 + y3
+F2 =~ y4 + y5 + y6
+E1 =~ y7 + y8 + y9
+E2 =~ y10 + y11 + y12
+E1 ~ F1 + F2
+E2 ~ F1
+E1 ~~ E2
+y1 ~~ y4
+"""
+
+
+@pytest.mark.parametrize("formulation", ["marginal", "conditional"])
+@pytest.mark.parametrize("factor", ["F1", "F2", "E1", "E2"])
+def test_reflection_flips_correlations_and_pair_loadings(formulation, factor):
+    """A factor's correlations and covarying disturbances carry its sign too."""
+    rng = np.random.default_rng(6)
+    frame = pd.DataFrame(
+        rng.normal(size=(50, 12)), columns=[f"y{i}" for i in range(1, 13)]
+    )
+    m = pathmc.model(BLOCKS, data=frame, formulation=formulation)
+    pmodel = m._pymc_model
+    reported = [
+        "beta_y2",
+        "beta_y5",
+        "beta_y8",
+        "beta_y11",
+        "beta_E1",
+        "beta_E2",
+        "sigma_F1",
+        "sigma_F2",
+        "sigma_E1",
+        "sigma_E2",
+        "chol_F1_F2_corr",
+        "rescov_load_a",
+        "rescov_load_b",
+        "rescov_corr",
+    ]
+    if formulation == "conditional":
+        reported += ["F1", "F2", "E1", "E2"]
+    values = _random_raw(pmodel, seed=8)
+    mirror = _reflect(pmodel, values, factor)
     np.testing.assert_allclose(_logp(pmodel, mirror), _logp(pmodel, values))
     before = _evaluate(pmodel, values, reported)
     after = _evaluate(pmodel, mirror, reported)

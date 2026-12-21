@@ -2164,16 +2164,18 @@ def factor_block_correlations(
         members = sorted(block)
         name = f"chol_{'_'.join(members)}"
         # The LKJCholeskyCov supplies only the correlation: its marginal is
-        # LKJ(eta) whatever the SD prior, so its own SDs are unused and get a
-        # scalar HalfNormal(1). pm.LKJCorr would be direct, but
-        # pm.compute_log_likelihood fails on it in PyMC 6.3.2. A vector
-        # sd_dist (one SD prior per factor) makes nutpie's initial point fail
-        # with "cannot set WRITEABLE flag".
+        # LKJ(eta) whatever the SD prior, so its own SDs are unused. They are
+        # held near 1 because the packed Cholesky lives on the covariance
+        # scale: a small SD squeezes the correlation's coordinates into a
+        # funnel, which caused most HS1939 divergences under HalfNormal(1).
+        # pm.LKJCorr would be direct, but pm.compute_log_likelihood fails on
+        # it in PyMC 6.3.2. A vector sd_dist (one SD prior per factor) makes
+        # nutpie's initial point fail with "cannot set WRITEABLE flag".
         _, corr, _ = pm.LKJCholeskyCov(
             f"{name}{RAW_SUFFIX}",
             n=len(members),
             eta=2.0,
-            sd_dist=pm.HalfNormal.dist(1.0),
+            sd_dist=pm.LogNormal.dist(mu=0.0, sigma=0.1),
             compute_corr=True,
         )
         scales.reported_correlation(name, members, corr)
