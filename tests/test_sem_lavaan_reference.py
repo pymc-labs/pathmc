@@ -1,0 +1,335 @@
+#   Copyright 2025 - 2026 The PyMC Labs Developers
+#
+#   Licensed under the Apache License, Version 2.0 (the "License");
+#   you may not use this file except in compliance with the License.
+#   You may obtain a copy of the License at
+#
+#       http://www.apache.org/licenses/LICENSE-2.0
+#
+#   Unless required by applicable law or agreed to in writing, software
+#   distributed under the License is distributed on an "AS IS" BASIS,
+#   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#   See the License for the specific language governing permissions and
+#   limitations under the License.
+"""Maximum likelihood on the marginal model against published lavaan fits.
+
+The marginal ``sem_obs`` log density is maximised with SciPy. Only the
+likelihood is optimised: priors, the LKJ density and the transform
+Jacobians are all left out, so the optimum is lavaan's ML estimate. The
+reference numbers are transcribed from the lavaan tutorial (lavaan's
+default ``sem()``/``cfa()`` settings, ML, N-divisor covariance):
+
+- Holzinger & Swineford (1939), https://lavaan.ugent.be/tutorial/cfa.html
+- Bollen's Political Democracy, https://lavaan.ugent.be/tutorial/sem.html
+- Wheaton et al. (1977), https://lavaan.ugent.be/tutorial/cov.html, fitted
+  here to rows with the published covariance (``data/generate_wheaton.py``)
+
+lavaan prints three decimals. Residual covariances are compared as the
+implied covariance, not the raw shared-cause loadings, which lie on a ridge.
+"""
+
+from __future__ import annotations
+
+import numpy as np
+import pandas as pd
+import pytensor.tensor as pt
+import pytest
+from pymc.blocking import DictToArrayBijection, RaveledVars
+from scipy import optimize, stats
+
+import pathmc
+from pathmc.paths import data_dir
+
+HOLZINGER = """
+visual  =~ x1 + x2 + x3
+textual =~ x4 + x5 + x6
+speed   =~ x7 + x8 + x9
+"""
+
+POLITICAL_DEMOCRACY = """
+ind60 =~ x1 + x2 + x3
+dem60 =~ y1 + y2 + y3 + y4
+dem65 =~ y5 + y6 + y7 + y8
+dem60 ~ ind60
+dem65 ~ ind60 + dem60
+y1 ~~ y5
+y2 ~~ y4 + y6
+y3 ~~ y7
+y4 ~~ y8
+y6 ~~ y8
+"""
+
+WHEATON = """
+ses     =~ education + sei
+alien67 =~ anomia67 + powerless67
+alien71 =~ anomia71 + powerless71
+alien71 ~ alien67 + ses
+alien67 ~ ses
+anomia67 ~~ anomia71
+powerless67 ~~ powerless71
+"""
+
+
+class MLFit:
+    """Maximise the observed log density of a compiled marginal model."""
+
+    def __init__(self, path_model: pathmc.PathModel, seed: int = 0) -> None:
+        model = path_model._pymc_model
+        self.model = model
+        self.path_model = path_model
+        value_vars = model.value_vars
+        loglik = model.logp(vars=model.observed_RVs, jacobian=False)
+        grads = pt.grad(loglik, value_vars)
+        fn = model.compile_fn([loglik, *grads], inputs=value_vars, point_fn=False)
+        start = model.initial_point()
+        rng = np.random.default_rng(seed)
+        for name in start:
+            if name.startswith("rescov_load"):
+                # The likelihood gradient vanishes when both loadings are 0.
+                start[name] = start[name] + 0.5 + 0.1 * rng.random(start[name].shape)
+        info = DictToArrayBijection.map(start).point_map_info
+        self._info = info
+
+        def _unpack(x):
+            return DictToArrayBijection.rmap(RaveledVars(x, info))
+
+        def objective(x):
+            point = _unpack(x)
+            out = fn(*[point[v.name] for v in value_vars])
+            grad = np.concatenate([np.ravel(g) for g in out[1:]])
+            return -float(out[0]), -grad
+
+        x0 = DictToArrayBijection.map(start).data
+        result = optimize.minimize(
+            objective,
+            x0,
+            jac=True,
+            method="L-BFGS-B",
+            options={"maxiter": 20_000, "maxfun": 40_000, "gtol": 1e-9, "ftol": 1e-15},
+        )
+        self.result = result
+        self.loglik = -float(result.fun)
+        point = _unpack(result.x)
+        names = [v.name for v in (*model.free_RVs, *model.deterministics)]
+        outs = model.replace_rvs_by_values([model[n] for n in names])
+        values = model.compile_fn(
+            outs, inputs=value_vars, point_fn=False, on_unused_input="ignore"
+        )(*[point[v.name] for v in value_vars])
+        self.values = dict(zip(names, values, strict=True))
+
+    def beta(self, lhs: str, predictor: str) -> float:
+        preds = list(self.model.coords[f"{lhs}_predictors"])
+        return float(self.values[f"beta_{lhs}"][preds.index(predictor)])
+
+    def residual_cov(self, a: str, b: str) -> float:
+        """Total residual (co)variance: unique part plus shared causes."""
+        pairs = self.path_model._graph_info.residual_pairs
+        load_a = self.values.get("rescov_load_a", np.zeros(0))
+        load_b = self.values.get("rescov_load_b", np.zeros(0))
+        if a == b:
+            total = float(self.values[f"sigma_{a}"]) ** 2
+            for k, (u, v) in enumerate(pairs):
+                total += load_a[k] ** 2 if u == a else 0.0
+                total += load_b[k] ** 2 if v == a else 0.0
+            return total
+        k = pairs.index(tuple(sorted((a, b))))
+        return float(load_a[k] * load_b[k])
+
+    def factor_cov(self, block: str, a: str, b: str) -> float:
+        members = block.split("_")
+        i, j = members.index(a), members.index(b)
+        sd = self.values[f"chol_{block}_stds"]
+        return float(self.values[f"chol_{block}_corr"][i, j] * sd[i] * sd[j])
+
+    def chi_square(self) -> float:
+        """Likelihood-ratio statistic against the saturated model, as lavaan."""
+        y = self.path_model._data.to_pandas()[
+            list(self.model.coords["sem_vars"])
+        ].to_numpy()
+        cov = np.cov(y, rowvar=False, ddof=0)
+        saturated = stats.multivariate_normal(y.mean(axis=0), cov).logpdf(y).sum()
+        return 2.0 * (saturated - self.loglik)
+
+
+def _close(estimate: float, reference: float) -> None:
+    """Agreement to lavaan's printed precision, allowing for its rounding."""
+    assert abs(estimate - reference) <= 1.5e-3 + 2e-4 * abs(reference), (
+        estimate,
+        reference,
+    )
+
+
+@pytest.fixture(scope="module")
+def holzinger():
+    df = pd.read_csv(data_dir / "holzinger_swineford_1939.csv")
+    return MLFit(pathmc.model(HOLZINGER, data=df[[f"x{i}" for i in range(1, 10)]]))
+
+
+@pytest.fixture(scope="module")
+def political_democracy():
+    df = pd.read_csv(data_dir / "political_democracy.csv")
+    return MLFit(pathmc.model(POLITICAL_DEMOCRACY, data=df))
+
+
+@pytest.fixture(scope="module")
+def wheaton():
+    df = pd.read_csv(data_dir / "wheaton_1977.csv")
+    return MLFit(pathmc.model(WHEATON, data=df))
+
+
+class TestHolzingerSwineford:
+    def test_converged(self, holzinger):
+        assert holzinger.result.success, holzinger.result.message
+
+    def test_chi_square(self, holzinger):
+        assert abs(holzinger.chi_square() - 85.306) < 2e-3
+
+    @pytest.mark.parametrize(
+        ("indicator", "factor", "reference"),
+        [
+            ("x2", "visual", 0.554),
+            ("x3", "visual", 0.729),
+            ("x5", "textual", 1.113),
+            ("x6", "textual", 0.926),
+            ("x8", "speed", 1.180),
+            ("x9", "speed", 1.082),
+        ],
+    )
+    def test_loadings(self, holzinger, indicator, factor, reference):
+        _close(holzinger.beta(indicator, factor), reference)
+
+    @pytest.mark.parametrize(
+        ("a", "b", "reference"),
+        [
+            ("visual", "visual", 0.809),
+            ("textual", "textual", 0.979),
+            ("speed", "speed", 0.384),
+            ("visual", "textual", 0.408),
+            ("visual", "speed", 0.262),
+            ("textual", "speed", 0.173),
+        ],
+    )
+    def test_factor_covariances(self, holzinger, a, b, reference):
+        _close(holzinger.factor_cov("speed_textual_visual", a, b), reference)
+
+    @pytest.mark.parametrize(
+        ("indicator", "reference"),
+        [
+            ("x1", 0.549),
+            ("x2", 1.134),
+            ("x3", 0.844),
+            ("x4", 0.371),
+            ("x5", 0.446),
+            ("x6", 0.356),
+            ("x7", 0.799),
+            ("x8", 0.488),
+            ("x9", 0.566),
+        ],
+    )
+    def test_residual_variances(self, holzinger, indicator, reference):
+        _close(holzinger.residual_cov(indicator, indicator), reference)
+
+
+class TestPoliticalDemocracy:
+    def test_converged(self, political_democracy):
+        assert political_democracy.result.success, political_democracy.result.message
+
+    def test_chi_square(self, political_democracy):
+        assert abs(political_democracy.chi_square() - 38.125) < 2e-3
+
+    @pytest.mark.parametrize(
+        ("lhs", "rhs", "reference"),
+        [
+            ("x2", "ind60", 2.180),
+            ("x3", "ind60", 1.819),
+            ("y2", "dem60", 1.257),
+            ("y3", "dem60", 1.058),
+            ("y4", "dem60", 1.265),
+            ("y6", "dem65", 1.186),
+            ("y7", "dem65", 1.280),
+            ("y8", "dem65", 1.266),
+            ("dem60", "ind60", 1.483),
+            ("dem65", "ind60", 0.572),
+            ("dem65", "dem60", 0.837),
+        ],
+    )
+    def test_loadings_and_paths(self, political_democracy, lhs, rhs, reference):
+        _close(political_democracy.beta(lhs, rhs), reference)
+
+    @pytest.mark.parametrize(
+        ("a", "b", "reference"),
+        [
+            ("y1", "y5", 0.624),
+            ("y2", "y4", 1.313),
+            ("y2", "y6", 2.153),
+            ("y3", "y7", 0.795),
+            ("y4", "y8", 0.348),
+            ("y6", "y8", 1.356),
+            ("x1", "x1", 0.082),
+            ("x2", "x2", 0.120),
+            ("x3", "x3", 0.467),
+            ("y1", "y1", 1.891),
+            ("y2", "y2", 7.373),
+            ("y3", "y3", 5.067),
+            ("y4", "y4", 3.148),
+            ("y5", "y5", 2.351),
+            ("y6", "y6", 4.954),
+            ("y7", "y7", 3.431),
+            ("y8", "y8", 3.254),
+        ],
+    )
+    def test_residual_covariances(self, political_democracy, a, b, reference):
+        _close(political_democracy.residual_cov(a, b), reference)
+
+    @pytest.mark.parametrize(
+        ("factor", "reference"),
+        [("ind60", 0.448), ("dem60", 3.956), ("dem65", 0.172)],
+    )
+    def test_factor_variances(self, political_democracy, factor, reference):
+        sd = float(political_democracy.values[f"sigma_{factor}"])
+        _close(sd**2, reference)
+
+
+class TestWheaton:
+    def test_converged(self, wheaton):
+        assert wheaton.result.success, wheaton.result.message
+
+    def test_chi_square(self, wheaton):
+        assert abs(wheaton.chi_square() - 4.735) < 2e-3
+
+    @pytest.mark.parametrize(
+        ("lhs", "rhs", "reference"),
+        [
+            ("sei", "ses", 5.219),
+            ("powerless67", "alien67", 0.979),
+            ("powerless71", "alien71", 0.922),
+            ("alien71", "alien67", 0.607),
+            ("alien71", "ses", -0.227),
+            ("alien67", "ses", -0.575),
+        ],
+    )
+    def test_loadings_and_paths(self, wheaton, lhs, rhs, reference):
+        _close(wheaton.beta(lhs, rhs), reference)
+
+    @pytest.mark.parametrize(
+        ("a", "b", "reference"),
+        [
+            ("anomia67", "anomia71", 1.623),
+            ("powerless67", "powerless71", 0.339),
+            ("education", "education", 2.801),
+            ("sei", "sei", 264.597),
+            ("anomia67", "anomia67", 4.731),
+            ("powerless67", "powerless67", 2.563),
+            ("anomia71", "anomia71", 4.399),
+            ("powerless71", "powerless71", 3.070),
+        ],
+    )
+    def test_residual_covariances(self, wheaton, a, b, reference):
+        _close(wheaton.residual_cov(a, b), reference)
+
+    @pytest.mark.parametrize(
+        ("factor", "reference"),
+        [("ses", 6.798), ("alien67", 4.841), ("alien71", 4.083)],
+    )
+    def test_factor_variances(self, wheaton, factor, reference):
+        _close(float(wheaton.values[f"sigma_{factor}"]) ** 2, reference)
