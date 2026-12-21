@@ -482,6 +482,7 @@ PUBLIC_METHOD_CONTRACTS = {
         "implied_moments": "unscaled",
         "total_effects": "unscaled",
         "factor_scores": "unscaled",
+        "residual_correlations": "unscaled",
         "sem_report": "unscaled",
     }.items()
 }

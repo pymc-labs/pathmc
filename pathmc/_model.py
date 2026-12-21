@@ -1358,6 +1358,61 @@ class PathModel:
         idata = self._require_measurement_model("implied_moments")
         return implied_moment_dataset(self._sem_matrices(idata), posterior(idata))
 
+    def residual_correlations(
+        self, kind: Literal["mean", "draws"] = "mean"
+    ) -> pd.DataFrame | xr.DataArray:
+        """Observed minus model-implied correlations of the observed variables.
+
+        Each entry is a sample correlation minus the correlation the model
+        implies, as lavaan's ``lavResiduals()`` reports them. A large
+        positive entry means the model under-predicts how strongly two
+        variables move together, a common sign of a missing loading or
+        residual covariance. The root mean square of the off-diagonal
+        entries of the ``"mean"`` matrix is ``fit_measures().crmr_mean``.
+
+        Parameters
+        ----------
+        kind : {"mean", "draws"}, default "mean"
+            ``"mean"`` averages the residuals over the posterior draws.
+            ``"draws"`` returns the residuals of every draw.
+
+        Returns
+        -------
+        pd.DataFrame or xr.DataArray
+            For ``"mean"``, a square frame indexed by variable. For
+            ``"draws"``, an array with dims ``(chain, draw, variable,
+            variable_)``.
+
+        Raises
+        ------
+        RuntimeError
+            If the model was not fitted.
+        ValueError
+            If the model has no ``=~`` statement, or *kind* is unknown.
+        NotImplementedError
+            If an equation is nonlinear, a variable is non-Gaussian, or the
+            data have missing values.
+        """
+        from pathmc.idata import posterior
+        from pathmc.sem_results import correlation_residuals
+
+        if kind not in ("mean", "draws"):
+            raise ValueError(
+                f"Unknown kind '{kind}'. Use 'mean' for the posterior-mean "
+                "residuals or 'draws' for the residuals of every draw."
+            )
+        idata = self._require_measurement_model("residual_correlations")
+        assert self._data is not None
+        resid = correlation_residuals(
+            self._sem_matrices(idata), self._data, posterior(idata)
+        )
+        if kind == "draws":
+            return resid
+        names = [str(v) for v in resid["variable"].to_numpy()]
+        return pd.DataFrame(
+            resid.mean(("chain", "draw")).to_numpy(), index=names, columns=names
+        )
+
     def total_effects(self) -> xr.DataArray:
         """Total effect of every variable on every endogenous variable and factor.
 

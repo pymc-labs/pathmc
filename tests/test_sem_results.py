@@ -490,6 +490,36 @@ def test_posterior_mean_measures_use_the_averaged_residuals(political):
     assert "crmr" in measures.summary().index
 
 
+def test_residual_correlations_are_observed_minus_implied(political):
+    from pathmc.paths import data_dir
+
+    moments = political.implied_moments()
+    names = [str(v) for v in moments["cov"]["variable"].to_numpy()]
+    values = pd.read_csv(data_dir / "political_democracy.csv")[names].to_numpy(float)
+    observed = np.corrcoef(values, rowvar=False)
+    implied = _correlation(moments["cov"].to_numpy())
+
+    draws = political.residual_correlations("draws")
+    assert draws.dims == ("chain", "draw", "variable", "variable_")
+    np.testing.assert_allclose(draws.to_numpy(), observed - implied, atol=1e-12)
+
+    mean = political.residual_correlations()
+    assert list(mean.index) == list(mean.columns) == names
+    np.testing.assert_allclose(
+        mean.to_numpy(), observed - implied.mean(axis=(0, 1)), atol=1e-12
+    )
+    np.testing.assert_allclose(np.diag(mean.to_numpy()), 0.0, atol=1e-12)
+    np.testing.assert_allclose(mean.to_numpy(), mean.to_numpy().T, atol=1e-12)
+    rows, cols = np.tril_indices(len(names), k=-1)
+    crmr = np.sqrt(np.mean(mean.to_numpy()[rows, cols] ** 2))
+    assert crmr == pytest.approx(political.fit_measures(random_seed=0).crmr_mean)
+
+
+def test_residual_correlations_reject_an_unknown_kind(political):
+    with pytest.raises(ValueError, match="'mean'"):
+        political.residual_correlations("median")
+
+
 def test_report_without_diagnostics_drops_their_columns(political):
     report = political.sem_report(diagnostics=False, fit=False)
     assert report.columns[-1] == "Std.all"
@@ -588,6 +618,8 @@ def test_outputs_require_a_measurement_model():
     })
     with pytest.raises(ValueError, match="no factor"):
         m.parameter_table()
+    with pytest.raises(ValueError, match="no factor"):
+        m.residual_correlations()
 
 
 def test_outputs_require_a_fit():

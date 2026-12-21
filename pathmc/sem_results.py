@@ -880,6 +880,31 @@ def fit_measures(
     )
 
 
+def correlation_residuals(
+    matrices: SEMMatrices, data: nw.DataFrame, posterior: xr.Dataset
+) -> xr.DataArray:
+    """Observed minus model-implied correlations of each draw.
+
+    The convention of lavaan's ``lavResiduals(type = "cor.bollen")``: a
+    positive entry means the model under-predicts that correlation.
+    Covariates are included at their sample moments, so their residuals
+    with each other are 0.
+    """
+    _, sample_cov = _sample_moments(_joint_data(matrices, data))
+    _, cov = matrices.joint_moments()
+    names = list(matrices.joint_names)
+    return xr.DataArray(
+        _correlation(sample_cov) - _correlation(cov),
+        dims=("chain", "draw", "variable", "variable_"),
+        coords={
+            "chain": posterior.coords["chain"].to_numpy(),
+            "draw": posterior.coords["draw"].to_numpy(),
+            "variable": names,
+            "variable_": names,
+        },
+    )
+
+
 def factor_score_moments(
     matrices: SEMMatrices, data: nw.DataFrame, factors: list[str]
 ) -> tuple[np.ndarray, np.ndarray]:
