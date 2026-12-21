@@ -138,7 +138,7 @@ class MLFit:
     def factor_cov(self, block: str, a: str, b: str) -> float:
         members = block.split("_")
         i, j = members.index(a), members.index(b)
-        sd = self.values[f"chol_{block}_stds"]
+        sd = [float(self.values[f"sigma_{f}"]) for f in members]
         return float(self.values[f"chol_{block}_corr"][i, j] * sd[i] * sd[j])
 
     def chi_square(self) -> float:

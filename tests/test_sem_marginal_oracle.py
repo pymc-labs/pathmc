@@ -119,6 +119,12 @@ class _Point:
             return float(self[f"sigma_{var}"])
         return 1.0
 
+    def factor_cov(self, factors):
+        """Factor covariance: LKJ correlation scaled by each factor's SD."""
+        corr = self[f"chol_{'_'.join(factors)}_corr"]
+        sd = np.array([self.sd(f) for f in factors])
+        return corr * np.outer(sd, sd)
+
     def block_cov(self, name):
         return self[f"chol_{name}_corr"] * np.outer(
             self[f"chol_{name}_stds"], self[f"chol_{name}_stds"]
@@ -157,9 +163,7 @@ def test_cfa(identification, seed):
     p = _Point(m._pymc_model, seed)
     factors = ["F1", "F2", "F3"]
     lam = _lambda(p, factors, ys)
-    phi = p.block_cov("F1_F2_F3")
-    if identification == "std_lv":
-        phi = p["chol_F1_F2_F3_corr"]
+    phi = p.factor_cov(factors)
     theta = np.diag([p.sd(y) ** 2 for y in ys])
     sigma = lam @ phi @ lam.T + theta
     mu = np.array([p.beta(y, "Intercept") for y in ys])
@@ -178,7 +182,7 @@ def test_sem_with_covariate_and_overlapping_pairs(seed):
     b[2, 1] = p.beta("F3", "F2")
     gamma = np.array([0.0, 0.0, p.beta("F3", "x")])
     psi = np.zeros((3, 3))
-    psi[:2, :2] = p.block_cov("F1_F2")
+    psi[:2, :2] = p.factor_cov(["F1", "F2"])
     psi[2, 2] = p.sd("F3") ** 2
     theta = np.diag([p.sd(y) ** 2 for y in ys])
     a, c = p["rescov_load_a"], p["rescov_load_b"]

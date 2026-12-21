@@ -157,7 +157,7 @@ def test_conditional_logp_matches_scipy(identification, seed):
     np.testing.assert_allclose(logp_obs, expected_obs, rtol=1e-8)
 
     corr = v["chol_F1_F2_corr"]
-    sd = np.ones(2) if unit else v["chol_F1_F2_stds"]
+    sd = np.ones(2) if unit else np.array([v["sigma_F1"], v["sigma_F2"]])
     phi = corr * np.outer(sd, sd)
     expected_eta = (
         stats
@@ -244,10 +244,13 @@ class TestSimulate:
         "beta_y8": [1.0, 0.9],
         "beta_y9": [0.0, 1.3],
         "beta_F3": [0.5, -0.3, 0.4],
-        # Packed lower Cholesky factor of SDs (1.2, 0.8) with correlation 0.4.
-        "chol_F1_F2": np.linalg.cholesky(np.array([[1.44, 0.384], [0.384, 0.64]]))[
+        # Only the correlation (0.4) of this packed factor is used; the factor
+        # SDs (1.2, 0.8) come from sigma_F1 and sigma_F2.
+        "chol_F1_F2": np.linalg.cholesky(np.array([[1.0, 0.4], [0.4, 1.0]]))[
             np.tril_indices(2)
         ],
+        "sigma_F1": 1.2,
+        "sigma_F2": 0.8,
         "sigma_F3": 0.6,
         "rescov_load_a": np.array([0.4, 0.3]),
         "rescov_load_b": np.array([0.5, -0.4]),
@@ -286,6 +289,7 @@ class TestSimulate:
         template = pathmc.simulate_params_template(SEM, frame)
         assert set(template) == set(self.PARAMS_MARKER)
         assert template["chol_F1_F2"]["shape"] == (3,)
+        assert template["sigma_F1"]["kind"] == "scalar"
         assert template["rescov_load_a"]["shape"] == (2,)
 
     def test_moments_match_lisrel(self):

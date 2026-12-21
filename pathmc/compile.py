@@ -2074,11 +2074,11 @@ def exogenous_factor_covariance(
 ) -> tuple[dict[str, Any], list[tuple[list[str], Any]]]:
     """Create the covariance parameters of the exogenous factors.
 
-    A factor outside the covarying block gets its SD, ``sigma_{factor}`` or
-    1 when its loadings are all free. Covarying factors get one lower
-    Cholesky factor per block: ``chol_{block}`` from an LKJ prior, as
-    observed residual blocks do. Shared by the conditional and the marginal
-    compilers so both create the same named parameters.
+    Every factor gets its SD, ``sigma_{factor}`` or 1 when its loadings
+    are all free. Covarying factors also get one LKJ correlation per block,
+    read from ``chol_{block}`` (whose own SDs are unused). Shared by the
+    conditional and the marginal compilers so both create the same named
+    parameters.
 
     Returns
     -------
@@ -2103,23 +2103,21 @@ def exogenous_factor_covariance(
     blocks: list[tuple[list[str], Any]] = []
     for block in graph_info.factor_cov_blocks:
         members = sorted(block)
-        if not block & unit_factors:
-            chol = LKJResidual().cholesky(members, priors)
-        else:
-            # Some scales are fixed at 1, so only the correlation is free. It
-            # comes from an LKJCholeskyCov, whose correlation marginal is
-            # LKJ(eta) whatever its SD prior; those SDs are unused. pm.LKJCorr
-            # would be direct, but pm.compute_log_likelihood fails on it in
-            # PyMC 6.3 (it casts by the value variable's name).
-            _, corr, _ = pm.LKJCholeskyCov(
-                f"chol_{'_'.join(members)}",
-                n=len(members),
-                eta=2.0,
-                sd_dist=pm.HalfNormal.dist(1.0),
-                compute_corr=True,
-            )
-            sds = pt.stack([_scale(f) for f in members])
-            chol = sds[:, None] * pt.linalg.cholesky(corr)
+        # The LKJCholeskyCov supplies only the correlation: its marginal is
+        # LKJ(eta) whatever the SD prior, so its own SDs are unused and get a
+        # scalar HalfNormal(1). Scales come from sigma_{factor} (or 1).
+        # pm.LKJCorr would be direct, but pm.compute_log_likelihood fails on
+        # it in PyMC 6.3.2. A vector sd_dist (one SD prior per factor) makes
+        # nutpie's initial point fail with "cannot set WRITEABLE flag".
+        _, corr, _ = pm.LKJCholeskyCov(
+            f"chol_{'_'.join(members)}",
+            n=len(members),
+            eta=2.0,
+            sd_dist=pm.HalfNormal.dist(1.0),
+            compute_corr=True,
+        )
+        sds = pt.stack([_scale(f) for f in members])
+        chol = sds[:, None] * pt.linalg.cholesky(corr)
         blocks.append((members, chol))
     return scales, blocks
 
