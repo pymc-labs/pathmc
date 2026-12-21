@@ -159,9 +159,7 @@ class SEMReport:
         if self.table["fixed"].any():
             notes.append("Rows marked fixed are set by the identification.")
         if (self.table["residual"]).any():
-            notes.append(
-                "A leading '.' marks a residual (co)variance or an intercept."
-            )
+            notes.append("A leading '.' marks a residual (co)variance or an intercept.")
         return notes
 
     def _header_lines(self) -> list[str]:
@@ -315,7 +313,9 @@ class SEMReport:
                     f'<td style="text-align:right">{html.escape(c)}</td>'
                     for c in line.cells
                 )
-                body.append(f'<tr><td style="padding-left:24px">{label}</td>{cells}</tr>')
+                body.append(
+                    f'<tr><td style="padding-left:24px">{label}</td>{cells}</tr>'
+                )
         header = "".join(
             f"<div>{html.escape(line)}</div>" for line in self._header_lines()
         )

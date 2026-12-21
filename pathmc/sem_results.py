@@ -32,7 +32,6 @@ comparable with the sample moments as lavaan compares them.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any
 
 import arviz as az
 import narwhals.stable.v1 as nw
@@ -115,9 +114,7 @@ class SEMMatrices:
     _index: dict[str, int] = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
-        object.__setattr__(
-            self, "_index", {v: i for i, v in enumerate(self.variables)}
-        )
+        object.__setattr__(self, "_index", {v: i for i, v in enumerate(self.variables)})
 
     def index(self, var: str) -> int:
         """Position of *var* among :attr:`variables`."""
@@ -174,9 +171,7 @@ class SEMMatrices:
     def total_sd(self) -> dict[str, np.ndarray]:
         """Implied total SD of every variable and covariate, per draw."""
         _, cov_v = self.variable_moments()
-        sd = {
-            v: np.sqrt(cov_v[..., i, i]) for i, v in enumerate(self.variables)
-        }
+        sd = {v: np.sqrt(cov_v[..., i, i]) for i, v in enumerate(self.variables)}
         shape = cov_v.shape[:-2]
         for k, x in enumerate(self.covariates):
             sd[x] = np.broadcast_to(np.sqrt(self.covariate_cov[k, k]), shape)
@@ -553,12 +548,12 @@ def parameter_rows(
         from pathmc.effects import evaluate_defined_params
 
         shape = matrices.A.shape[:2]
-        labeled = {
-            r.label: r.draws.reshape(-1) for r in rows if r.label is not None
-        }
+        labeled = {r.label: r.draws.reshape(-1) for r in rows if r.label is not None}
         defined = evaluate_defined_params(spec, labeled)
         for dp in spec.defined_params:
-            draws = np.broadcast_to(np.asarray(defined[dp.name]), (shape[0] * shape[1],))
+            draws = np.broadcast_to(
+                np.asarray(defined[dp.name]), (shape[0] * shape[1],)
+            )
             rows.append(
                 _Row(
                     "Defined parameters",
@@ -575,15 +570,15 @@ def parameter_rows(
     return rows
 
 
-def parameter_frame(rows: list[_Row], hdi_prob: float = DEFAULT_HDI_PROB) -> pd.DataFrame:
+def parameter_frame(
+    rows: list[_Row], hdi_prob: float = DEFAULT_HDI_PROB
+) -> pd.DataFrame:
     """Summarise parameter rows into a tidy frame with :data:`TABLE_COLUMNS`."""
     records = []
     for row in rows:
         draws = np.asarray(row.draws, dtype=float)
         flat = draws.reshape(-1)
-        std = (
-            float(np.mean(row.std_all)) if row.std_all is not None else float("nan")
-        )
+        std = float(np.mean(row.std_all)) if row.std_all is not None else float("nan")
         if row.fixed:
             sd = low = high = r_hat = ess = float("nan")
         else:
@@ -895,9 +890,7 @@ def total_effects(matrices: SEMMatrices, posterior: xr.Dataset) -> xr.DataArray:
     )
 
 
-def implied_moment_dataset(
-    matrices: SEMMatrices, posterior: xr.Dataset
-) -> xr.Dataset:
+def implied_moment_dataset(matrices: SEMMatrices, posterior: xr.Dataset) -> xr.Dataset:
     """Implied mean and covariance of the observed variables and covariates."""
     mean, cov = matrices.joint_moments()
     names = list(matrices.joint_names)
