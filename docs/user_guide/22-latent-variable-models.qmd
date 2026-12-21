@@ -84,6 +84,8 @@ y2 ~~ y4 + y6
 
 `y2 ~~ y4 + y6` frees two covariances; `y4` and `y6` stay uncorrelated. Each pair gets its own standard-normal shared cause with loadings `rescov_load_a` (positive) and `rescov_load_b`, so the residual covariance is `rescov_load_a * rescov_load_b` and `sigma_{indicator}` is the unique part of that indicator's residual SD. The two loadings lie on a ridge, and only their product is identified. Read the covariance from `parameter_table()` and the correlation from `rescov_corr`, not from the loadings.
 
+Shared causes cannot produce every residual covariance matrix when the pairs form a cycle, such as `y2 ~~ y4`, `y4 ~~ y8`, `y8 ~~ y6` and `y6 ~~ y2` in the Political Democracy model. Each pair uses at least `2 |r|` of its members' residual variance for a residual correlation `r`, so around a cycle whose pairs share one size of correlation that size cannot exceed 0.5. Pairs that form a tree have no such limit. If a cyclic model's `rescov_corr` draws pile up near 0.5, the limit may be binding.
+
 Between observed variables that are not indicators, `~~` keeps its path-model meaning: the connected variables form one LKJ block with a full residual correlation matrix (see [Model Specification](11-model-specification.qmd)).
 
 Exogenous factors covary freely by default, as in lavaan.
