@@ -75,9 +75,7 @@ def _check_identification(identification: str) -> None:
         )
 
 
-def measurement_info(
-    spec: Spec, identification: str = "marker"
-) -> MeasurementInfo:
+def measurement_info(spec: Spec, identification: str = "marker") -> MeasurementInfo:
     """Summarize the factors, indicators and scale markers of *spec*."""
     _check_identification(identification)
     indicators: dict[str, tuple[str, ...]] = {}
@@ -116,9 +114,7 @@ def _marker(
     return first.variable
 
 
-def expand_measurements(
-    spec: Spec, identification: str = "marker"
-) -> Spec:
+def expand_measurements(spec: Spec, identification: str = "marker") -> Spec:
     """Rewrite each ``=~`` statement as regressions on a latent factor.
 
     The returned spec keeps ``measurements`` for rendering and adds:
@@ -208,9 +204,7 @@ def endogenous_factors(spec: Spec) -> set[str]:
     return {reg.lhs for reg in expanded.regressions if reg.lhs in factors}
 
 
-def identification_warnings(
-    spec: Spec, identification: str = "marker"
-) -> list[str]:
+def identification_warnings(spec: Spec, identification: str = "marker") -> list[str]:
     """Return data-free warnings about a measurement model's identification.
 
     These are necessary-condition heuristics, not proofs:
@@ -259,9 +253,9 @@ def identification_warnings(
                 )
 
     observed = info.observed_indicators
-    all_vars = {
-        t.variable for reg in expanded.regressions for t in reg.terms
-    } | {reg.lhs for reg in expanded.regressions}
+    all_vars = {t.variable for reg in expanded.regressions for t in reg.terms} | {
+        reg.lhs for reg in expanded.regressions
+    }
     if all_vars - factors - observed:
         return messages
 

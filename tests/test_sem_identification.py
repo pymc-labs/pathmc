@@ -53,9 +53,7 @@ class TestLatentProjection:
         # y2 ~~ y4 and y4 ~~ y6: y4 is a collider between the two confounders,
         # so y2 and y6 stay d-separated given the factor. A block would link
         # them.
-        gi = build_graph(
-            parse_spec("F =~ y2 + y4 + y6 + y8\ny2 ~~ y4\ny4 ~~ y6")
-        )
+        gi = build_graph(parse_spec("F =~ y2 + y4 + y6 + y8\ny2 ~~ y4\ny4 ~~ y6"))
         dag, _ = _with_residual_confounders(gi)
         assert nx.is_d_separator(dag, {"y2"}, {"y6"}, {"F"})
         assert not nx.is_d_separator(dag, {"y2"}, {"y4"}, {"F"})
