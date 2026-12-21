@@ -267,7 +267,8 @@ def identification_warnings(spec: Spec, identification: str = "marker") -> list[
 
     - a factor with one indicator is not identified;
     - an exogenous factor with two indicators is identified only through
-      its covariance with another factor or a structural path;
+      its covariance with another factor, a structural path, or an
+      observed outcome that is not an indicator;
     - the t-rule: free parameters must not exceed the number of observed
       moments, p(p+1)/2 covariances plus p means. It is checked only when
       every observed variable is an indicator, because observed covariates
@@ -284,10 +285,16 @@ def identification_warnings(spec: Spec, identification: str = "marker") -> list[
         reg.lhs: [t.variable for t in reg.terms if t.variable in factors]
         for reg in expanded.regressions
     }
+    # A structural path or an observed outcome other than the factor's own
+    # indicators supplies the covariances that identify its second loading.
     connected = {
         f
         for f in factors
-        if any(f in parents for lhs, parents in structural.items() if lhs in factors)
+        if any(
+            f in parents
+            for lhs, parents in structural.items()
+            if lhs in factors or lhs not in info.observed_indicators
+        )
     }
     messages: list[str] = []
     for factor in info.latent_factors:
@@ -302,10 +309,10 @@ def identification_warnings(spec: Spec, identification: str = "marker") -> list[
         elif n == 2 and factor in exogenous and len(exogenous) == 1:
             if factor not in connected:
                 messages.append(
-                    f"Factor '{factor}' has two indicators and no covariance "
-                    "or structural path to another factor, so its loading is "
-                    "not identified. Add an indicator or relate it to "
-                    "another factor."
+                    f"Factor '{factor}' has two indicators and no covariance, "
+                    "structural path or observed outcome, so its loading is "
+                    "not identified. Add an indicator, or relate it to "
+                    "another factor or an observed outcome."
                 )
 
     observed = info.observed_indicators

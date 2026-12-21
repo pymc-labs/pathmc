@@ -109,6 +109,11 @@ class TestIdentificationWarnings:
         )
         assert identification_warnings(spec) == []
 
+    def test_two_indicator_factor_with_observed_outcome_is_clean(self):
+        # An observed outcome of the factor acts as a third indicator.
+        spec = parse_spec("F =~ x1 + x2\nx3 ~ F")
+        assert identification_warnings(spec) == []
+
     def test_t_rule(self):
         spec = parse_spec("F =~ y1 + y2 + y3\ny1 ~~ y2\ny1 ~~ y3\ny2 ~~ y3")
         messages = identification_warnings(spec)
