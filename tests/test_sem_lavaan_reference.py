@@ -213,6 +213,21 @@ class MLFit:
         return 2.0 * (saturated - self.loglik)
 
 
+def _assert_residual_measures(measures, *, srmr: float, crmr: float) -> None:
+    """Compare SRMR and CRMR at the ML point with lavaan's values.
+
+    The references are lavaan 0.7.4 ``fitMeasures()`` on the same data files
+    without a mean structure (``srmr`` and ``crmr``; equal to
+    ``srmr_bentler_nomean`` and ``crmr_nomean`` with one). The tutorial pages
+    publish only the Holzinger-Swineford SRMR. At a single draw the
+    posterior-mean measures equal the per-draw ones.
+    """
+    assert abs(float(measures.srmr[0, 0]) - srmr) <= 5e-4
+    assert abs(float(measures.crmr[0, 0]) - crmr) <= 5e-4
+    assert measures.srmr_mean == pytest.approx(float(measures.srmr[0, 0]))
+    assert measures.crmr_mean == pytest.approx(float(measures.crmr[0, 0]))
+
+
 def _close(estimate: float, reference: float) -> None:
     """Agreement to lavaan's printed precision, allowing for its rounding."""
     assert abs(estimate - reference) <= 1.5e-3 + 2e-4 * abs(reference), (
@@ -297,6 +312,7 @@ class TestHolzingerSwineford:
         assert measures.df == 24
         assert measures.n_free == 21 + 9
         assert abs(float(measures.srmr[0, 0]) - 0.065) <= 5e-4 + 1e-9
+        _assert_residual_measures(measures, srmr=0.06521, crmr=0.07290)
 
 
 class TestPoliticalDemocracy:
@@ -363,6 +379,7 @@ class TestPoliticalDemocracy:
         assert abs(float(measures.chi2[0, 0]) - 38.125) < 2e-3
         assert measures.df == 35
         assert measures.n_free == 31 + 11
+        _assert_residual_measures(measures, srmr=0.04442, crmr=0.04878)
 
     @pytest.mark.parametrize(
         ("lhs", "op", "rhs", "reference"),
@@ -456,6 +473,7 @@ class TestWheaton:
         assert abs(float(measures.chi2[0, 0]) - 4.735) < 2e-3
         assert measures.df == 4
         assert measures.n_free == 17 + 6
+        _assert_residual_measures(measures, srmr=0.00745, crmr=0.00881)
 
     @pytest.mark.parametrize(
         ("lhs", "op", "rhs", "reference"),

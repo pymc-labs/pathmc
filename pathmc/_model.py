@@ -1282,8 +1282,18 @@ class PathModel:
           the posterior predictive p-value of blavaan;
         - ``srmr``: Bentler's standardised root mean square residual of the
           covariances;
+        - ``crmr``: the correlation root mean square residual, which leaves
+          out the variances;
         - ``brmsea``: the Bayesian RMSEA of Hoofs et al. (2018),
           ``sqrt(max(0, chi2 - p*) / ((p* - p_D) N))``.
+
+        Every draw's SRMR and CRMR also counts the distance of that draw from
+        the posterior centre, so their posterior means exceed lavaan's ML
+        values, more so in small samples. ``srmr_mean`` and ``crmr_mean``
+        average the residuals over draws first, so they compare with
+        lavaan's values and separate competing models more clearly.
+        ``sem_report()`` shows ``crmr_mean``, which is not affected by
+        uncertainty in the variances.
 
         Parameters
         ----------
@@ -1538,7 +1548,7 @@ class PathModel:
                 f"{float(np.mean(measures.chi2)):.{decimals}f} on {measures.df} df"
             )
             header["PPP"] = f"{measures.ppp:.{decimals}f}"
-            header["SRMR"] = f"{float(np.mean(measures.srmr)):.{decimals}f}"
+            header["CRMR"] = f"{measures.crmr_mean:.{decimals}f}"
             header["BRMSEA"] = f"{float(np.mean(measures.brmsea)):.{decimals}f}"
         if (
             loo

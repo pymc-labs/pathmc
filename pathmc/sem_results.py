@@ -645,9 +645,29 @@ def srmr(sample_cov: np.ndarray, cov: np.ndarray) -> np.ndarray:
     """
     sd = np.sqrt(np.diagonal(sample_cov, axis1=-2, axis2=-1))
     resid = (sample_cov - cov) / (sd[..., :, None] * sd[..., None, :])
-    q = cov.shape[-1]
-    rows, cols = np.tril_indices(q)
+    return _root_mean_square(resid, diagonal=True)
+
+
+def _correlation(cov: np.ndarray) -> np.ndarray:
+    sd = np.sqrt(np.diagonal(cov, axis1=-2, axis2=-1))
+    return cov / (sd[..., :, None] * sd[..., None, :])
+
+
+def _root_mean_square(resid: np.ndarray, *, diagonal: bool) -> np.ndarray:
+    rows, cols = np.tril_indices(resid.shape[-1], k=0 if diagonal else -1)
     return np.sqrt(np.mean(resid[..., rows, cols] ** 2, axis=-1))
+
+
+def crmr(sample_cov: np.ndarray, cov: np.ndarray) -> np.ndarray:
+    """Correlation root mean square residual (lavaan's ``crmr``).
+
+    Both matrices are converted to correlations, and the residuals are
+    averaged over the ``q (q - 1) / 2`` off-diagonal elements, so the
+    variances drop out of the comparison.
+    """
+    return _root_mean_square(
+        _correlation(sample_cov) - _correlation(cov), diagonal=False
+    )
 
 
 @dataclass(frozen=True)
@@ -674,6 +694,14 @@ class FitMeasures:
         The same discrepancy for a dataset replicated from each draw.
     srmr : np.ndarray
         Standardised root mean square residual at each draw.
+    crmr : np.ndarray
+        Correlation root mean square residual at each draw.
+    srmr_mean : float
+        SRMR of the posterior-mean residuals: the residuals are averaged
+        over draws before they are squared, so it does not grow with
+        parameter uncertainty. At a single draw it equals ``srmr``.
+    crmr_mean : float
+        CRMR of the posterior-mean correlation residuals.
     brmsea : np.ndarray
         Bayesian RMSEA (Hoofs et al., 2018) at each draw.
     """
@@ -686,6 +714,9 @@ class FitMeasures:
     chi2: np.ndarray
     chi2_rep: np.ndarray
     srmr: np.ndarray
+    crmr: np.ndarray
+    srmr_mean: float
+    crmr_mean: float
     brmsea: np.ndarray
 
     @property
@@ -708,11 +739,11 @@ class FitMeasures:
         Returns
         -------
         pd.DataFrame
-            Index ``chi2``, ``chi2_rep``, ``srmr``, ``brmsea``; columns
+            Index ``chi2``, ``chi2_rep``, ``srmr``, ``crmr``, ``brmsea``; columns
             ``mean``, ``sd``, ``hdi_low``, ``hdi_high``.
         """
         records = {}
-        for name in ("chi2", "chi2_rep", "srmr", "brmsea"):
+        for name in ("chi2", "chi2_rep", "srmr", "crmr", "brmsea"):
             flat = np.asarray(getattr(self, name), dtype=float).reshape(-1)
             low, high = (float(v) for v in az.hdi(flat, prob=hdi_prob))
             records[name] = {
@@ -727,7 +758,7 @@ class FitMeasures:
         return (
             f"FitMeasures(n_obs={self.n_obs}, df={self.df}, "
             f"chi2={float(np.mean(self.chi2)):.3f}, ppp={self.ppp:.3f}, "
-            f"srmr={float(np.mean(self.srmr)):.3f}, "
+            f"srmr_mean={self.srmr_mean:.3f}, crmr_mean={self.crmr_mean:.3f}, "
             f"brmsea={float(np.mean(self.brmsea)):.3f})"
         )
 
@@ -782,6 +813,15 @@ def fit_measures(
     mean, cov = matrices.joint_moments()
     chi2 = ml_discrepancy(sample_mean, sample_cov, mean, cov, n_obs)
     fit_srmr = srmr(sample_cov, cov)
+    fit_crmr = crmr(sample_cov, cov)
+    draw_axes = tuple(range(cov.ndim - 2))
+    srmr_mean = float(srmr(sample_cov, cov.mean(axis=draw_axes)))
+    crmr_mean = float(
+        _root_mean_square(
+            _correlation(sample_cov) - _correlation(cov).mean(axis=draw_axes),
+            diagonal=False,
+        )
+    )
 
     p = len(matrices.observed)
     x = values[:, p:]
@@ -833,6 +873,9 @@ def fit_measures(
         chi2=chi2,
         chi2_rep=chi2_rep.reshape(shape),
         srmr=fit_srmr,
+        crmr=fit_crmr,
+        srmr_mean=srmr_mean,
+        crmr_mean=crmr_mean,
         brmsea=brmsea,
     )
 

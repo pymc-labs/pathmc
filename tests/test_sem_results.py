@@ -447,6 +447,47 @@ def test_report_renders_every_section(political):
     )
     assert "PPP" in report.header
     assert report.fit is not None and report.fit.df == 77 - report.fit.n_free
+    assert report.header["CRMR"] == f"{report.fit.crmr_mean:.3f}"
+    assert "SRMR" not in report.header
+
+
+def _correlation(cov: np.ndarray) -> np.ndarray:
+    sd = np.sqrt(np.diagonal(cov, axis1=-2, axis2=-1))
+    return cov / (sd[..., :, None] * sd[..., None, :])
+
+
+def test_crmr_averages_the_off_diagonal_correlation_residuals():
+    rng = np.random.default_rng(0)
+    a = rng.normal(size=(4, 4))
+    sample = a @ a.T + 4 * np.eye(4)
+    b = rng.normal(size=(3, 4, 4))
+    model = b @ np.swapaxes(b, -1, -2) + 4 * np.eye(4)
+    resid = _correlation(sample) - _correlation(model)
+    rows, cols = np.tril_indices(4, k=-1)
+    expected = np.sqrt(np.mean(resid[:, rows, cols] ** 2, axis=-1))
+    np.testing.assert_allclose(sr.crmr(sample, model), expected, rtol=1e-12)
+
+
+def test_posterior_mean_measures_use_the_averaged_residuals(political):
+    from pathmc.paths import data_dir
+
+    measures = political.fit_measures(random_seed=0)
+    moments = political.implied_moments()
+    names = [str(v) for v in moments["cov"]["variable"].to_numpy()]
+    values = pd.read_csv(data_dir / "political_democracy.csv")[names].to_numpy(float)
+    sample = np.cov(values, rowvar=False, ddof=0)
+    cov = moments["cov"].to_numpy()
+    sd = np.sqrt(np.diag(sample))
+    rows, cols = np.tril_indices(len(names))
+    bentler = ((sample - cov.mean(axis=(0, 1))) / np.outer(sd, sd))[rows, cols]
+    assert measures.srmr_mean == pytest.approx(np.sqrt(np.mean(bentler**2)))
+    lower = np.tril_indices(len(names), k=-1)
+    bollen = (_correlation(sample) - _correlation(cov).mean(axis=(0, 1)))[lower]
+    assert measures.crmr_mean == pytest.approx(np.sqrt(np.mean(bollen**2)))
+    assert measures.crmr.shape == measures.srmr.shape == (2, 4)
+    assert measures.srmr_mean <= float(np.mean(measures.srmr))
+    assert measures.crmr_mean <= float(np.mean(measures.crmr))
+    assert "crmr" in measures.summary().index
 
 
 def test_report_without_diagnostics_drops_their_columns(political):
