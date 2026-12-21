@@ -384,3 +384,76 @@ def sign_anchors(spec: Spec) -> dict[str, set[str]]:
         if m.factor in unit:
             anchors.setdefault(m.indicators[0].variable, set()).add(m.factor)
     return anchors
+
+
+@dataclass(frozen=True)
+class FactorAnchor:
+    """The loading that carries a factor's sign, and its scale when fixed.
+
+    Attributes
+    ----------
+    indicator : str
+        The anchoring indicator: an observed variable or, in a second-order
+        model, another factor.
+    fixed : float | None
+        The anchor's fixed loading under marker identification, or ``None``
+        when the factor's (disturbance) variance is fixed at 1 instead.
+    """
+
+    indicator: str
+    fixed: float | None
+
+
+def factor_anchors(spec: Spec) -> dict[str, FactorAnchor]:
+    """The anchor of every factor, read from an expanded spec.
+
+    A factor with a fixed loading is anchored by its first non-zero fixed
+    loading (the marker). A unit-variance factor is anchored by its first
+    indicator, whose loading is reported positive.
+
+    Raises
+    ------
+    ValueError
+        If every fixed loading of a factor is 0, which leaves its scale
+        unidentified.
+    """
+    unit = unit_variance_factors(spec)
+    anchors: dict[str, FactorAnchor] = {}
+    for m in spec.measurements:
+        if m.factor in unit:
+            anchors[m.factor] = FactorAnchor(m.indicators[0].variable, None)
+            continue
+        scaled = [t for t in m.indicators if t.fixed_value]
+        if not scaled:
+            raise ValueError(
+                f"Every fixed loading of factor '{m.factor}' is 0, so nothing "
+                "sets its scale. Fix one loading at a non-zero value, or free "
+                "them all (NA*) so its variance is fixed at 1."
+            )
+        value = scaled[0].fixed_value
+        assert value is not None
+        anchors[m.factor] = FactorAnchor(scaled[0].variable, float(value))
+    return anchors
+
+
+def rescaled_equations(spec: Spec) -> set[str]:
+    """Equations whose free coefficients are sampled on the unit-factor scale.
+
+    These are the equations of factors and of every variable with a free
+    coefficient on a factor (an anchor loading is sampled on its own).
+    Read from an expanded spec.
+    """
+    anchors = factor_anchors(spec)
+    rescaled: set[str] = set()
+    for reg in spec.regressions:
+        if reg.lhs in anchors:
+            rescaled.add(reg.lhs)
+            continue
+        for term in reg.terms:
+            if (
+                term.variable in anchors
+                and term.fixed_value is None
+                and anchors[term.variable].indicator != reg.lhs
+            ):
+                rescaled.add(reg.lhs)
+    return rescaled

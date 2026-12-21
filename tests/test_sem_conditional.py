@@ -121,11 +121,8 @@ def test_conditional_logp_matches_scipy(identification, seed):
     )
     pmodel = m._pymc_model
     point = _random_point(pmodel, seed)
-    names = [rv.name for rv in pmodel.free_RVs if rv.name != "F1_F2_joint"] + [
-        "F1",
-        "F2",
-        "chol_F1_F2_corr",
-        "chol_F1_F2_stds",
+    names = [rv.name for rv in pmodel.free_RVs] + [
+        d.name for d in pmodel.deterministics
     ]
     v = _values(pmodel, point, names)
     coords = pmodel.coords
@@ -156,37 +153,62 @@ def test_conditional_logp_matches_scipy(identification, seed):
     logp_obs = pmodel.compile_logp(vars=pmodel.observed_RVs, jacobian=False)(point)
     np.testing.assert_allclose(logp_obs, expected_obs, rtol=1e-8)
 
-    corr = v["chol_F1_F2_corr"]
-    sd = np.ones(2) if unit else np.array([v["sigma_F1"], v["sigma_F2"]])
-    phi = corr * np.outer(sd, sd)
+    # Factors are sampled at unit variance: the raw block correlation and a
+    # standard-normal disturbance for F3.
+    corr_raw = v["chol_F1_F2_raw_corr"]
     expected_eta = (
-        stats
-        .multivariate_normal(np.zeros(2), phi)
-        .logpdf(np.column_stack([v["F1"], v["F2"]]))
-        .sum()
+        stats.multivariate_normal(np.zeros(2), corr_raw).logpdf(v["F1_F2_joint"]).sum()
     )
-    b = dict(zip(coords["F3_predictors"], v["beta_F3"], strict=True))
-    assert "Intercept" not in b
-    mu_f3 = b["F1"] * v["F1"] + b["F2"] * v["F2"] + b["x"] * df["x"].to_numpy()
-    sigma_f3 = 1.0 if unit else v["sigma_F3"]
-    expected_eta += stats.norm.logpdf(v["F3"], mu_f3, sigma_f3).sum()
-    factor_rvs = [pmodel["F1_F2_joint"], pmodel["F3"]]
+    expected_eta += stats.norm.logpdf(v["F3_z"]).sum()
+    factor_rvs = [pmodel["F1_F2_joint"], pmodel["F3_z"]]
     logp_eta = pmodel.compile_logp(vars=factor_rvs, jacobian=False)(point)
     np.testing.assert_allclose(logp_eta, expected_eta, rtol=1e-8)
 
+    # Reported values are the raw ones rescaled by each factor's c_f.
+    raw = {f: v[f"lambda_marker_{f}_raw"] for f in FACTORS}
+    c = {f: np.sign(raw[f]) if unit else raw[f] for f in FACTORS}
+    np.testing.assert_allclose(v["F1"], c["F1"] * v["F1_F2_joint"][:, 0])
+    np.testing.assert_allclose(v["F2"], c["F2"] * v["F1_F2_joint"][:, 1])
+    signs = np.sign([c["F1"], c["F2"]])
+    np.testing.assert_allclose(v["chol_F1_F2_corr"], corr_raw * np.outer(signs, signs))
+    b = dict(zip(coords["F3_predictors"], v["beta_F3"], strict=True))
+    b_raw = dict(zip(coords["F3_predictors"], v["beta_F3_raw"], strict=True))
+    assert "Intercept" not in b
+    for p in ("F1", "F2"):
+        np.testing.assert_allclose(b[p], b_raw[p] * c["F3"] / c[p])
+    np.testing.assert_allclose(b["x"], b_raw["x"] * c["F3"])
+    mu_f3 = b["F1"] * v["F1"] + b["F2"] * v["F2"] + b["x"] * df["x"].to_numpy()
+    np.testing.assert_allclose(v["F3"], mu_f3 + c["F3"] * v["F3_z"])
+    for factor, inds in INDICATORS.items():
+        preds = list(coords[f"{inds[1]}_predictors"])
+        k = preds.index(factor)
+        np.testing.assert_allclose(
+            v[f"beta_{inds[1]}"][k], v[f"beta_{inds[1]}_raw"][k] / c[factor]
+        )
+        if unit:
+            np.testing.assert_allclose(v[f"lambda_marker_{factor}"], abs(raw[factor]))
+        else:
+            np.testing.assert_allclose(v[f"sigma_{factor}"], abs(raw[factor]))
 
-def test_std_lv_fixes_factor_scale_and_anchors_sign():
+
+def test_std_lv_fixes_factor_scale_and_reports_a_positive_anchor():
+    """The raw anchor is unrestricted; its reported value is positive."""
     m = pathmc.model(
         SEM, data=_sem_frame(), identification="std_lv", formulation="conditional"
     )
-    free = {rv.name for rv in m._pymc_model.free_RVs}
-    assert not {f"sigma_{f}" for f in FACTORS} & free
-    assert {f"lambda_marker_{f}" for f in FACTORS} <= free
+    pmodel = m._pymc_model
+    free = {rv.name for rv in pmodel.free_RVs}
+    deterministic = {d.name for d in pmodel.deterministics}
+    assert not {f"sigma_{f}" for f in FACTORS} & (free | deterministic)
+    assert {f"lambda_marker_{f}_raw" for f in FACTORS} <= free
+    assert {f"lambda_marker_{f}" for f in FACTORS} <= deterministic
+    point = {k: -np.abs(v) - 0.5 for k, v in pmodel.initial_point().items()}
+    v = _values(pmodel, point, [f"lambda_marker_{f}" for f in FACTORS])
     for factor, inds in INDICATORS.items():
-        assert factor not in m._pymc_model.coords[f"{inds[0]}_predictors"]
-        assert factor in m._pymc_model.coords[f"{inds[1]}_predictors"]
-        rv = m._pymc_model[f"lambda_marker_{factor}"]
-        assert rv.owner.op.name == "halfnormal"
+        assert factor not in pmodel.coords[f"{inds[0]}_predictors"]
+        assert factor in pmodel.coords[f"{inds[1]}_predictors"]
+        assert pmodel[f"lambda_marker_{factor}_raw"].owner.op.name == "normal"
+        assert v[f"lambda_marker_{factor}"] > 0
 
 
 def test_marker_loadings_are_fixed():
@@ -194,6 +216,7 @@ def test_marker_loadings_are_fixed():
     for factor, inds in INDICATORS.items():
         assert factor not in m._pymc_model.coords[f"{inds[0]}_predictors"]
         assert f"lambda_marker_{factor}" not in m._pymc_model.named_vars
+        assert f"sigma_{factor}" in {d.name for d in m._pymc_model.deterministics}
 
 
 def test_disturbance_pair_is_a_free_joint():
@@ -206,9 +229,25 @@ def test_disturbance_pair_is_a_free_joint():
     v = _values(
         pmodel,
         point,
-        ["F1", "beta_E1", "beta_E2", "sigma_E1", "sigma_E2"]
-        + ["rescov_load_a", "rescov_load_b", "E1_E2_joint"],
+        ["sigma_E1", "sigma_E2", "rescov_load_a", "rescov_load_b"]
+        + ["rescov_load_a_raw", "rescov_load_b_raw", "E1_E2_joint", "rescov_corr"]
+        + ["lambda_marker_E1_raw", "lambda_marker_E2_raw"],
     )
+    # The joint is sampled on the raw scale: unit unique variance per factor.
+    psi_raw = _pair_theta(
+        [1.0, 1.0],
+        v["rescov_load_a_raw"],
+        v["rescov_load_b_raw"],
+        ["E1", "E2"],
+        [("E1", "E2")],
+    )
+    expected = (
+        stats.multivariate_normal(np.zeros(2), psi_raw).logpdf(v["E1_E2_joint"]).sum()
+    )
+    logp = pmodel.compile_logp(vars=[pmodel["E1_E2_joint"]], jacobian=False)(point)
+    np.testing.assert_allclose(logp, expected, rtol=1e-8)
+    # Reported: Psi = C Psi_raw C with c = the raw marker loadings.
+    c = np.array([v["lambda_marker_E1_raw"], v["lambda_marker_E2_raw"]])
     psi = _pair_theta(
         [v["sigma_E1"], v["sigma_E2"]],
         v["rescov_load_a"],
@@ -216,13 +255,10 @@ def test_disturbance_pair_is_a_free_joint():
         ["E1", "E2"],
         [("E1", "E2")],
     )
-    expected = (
-        stats.multivariate_normal(np.zeros(2), psi).logpdf(v["E1_E2_joint"]).sum()
+    np.testing.assert_allclose(psi, psi_raw * np.outer(c, c))
+    np.testing.assert_allclose(
+        v["rescov_corr"], psi[0, 1] / np.sqrt(psi[0, 0] * psi[1, 1])
     )
-    logp = pmodel.compile_logp(vars=[pmodel["E1_E2_joint"]], jacobian=False)(point)
-    np.testing.assert_allclose(logp, expected, rtol=1e-8)
-    corr = _values(pmodel, point, ["rescov_corr"])["rescov_corr"]
-    np.testing.assert_allclose(corr, psi[0, 1] / np.sqrt(psi[0, 0] * psi[1, 1]))
 
 
 def test_unit_variance_disturbance_pair_rejected():

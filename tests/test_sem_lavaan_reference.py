@@ -73,7 +73,9 @@ powerless67 ~~ powerless71
 class MLFit:
     """Maximise the observed log density of a compiled marginal model."""
 
-    def __init__(self, path_model: pathmc.PathModel, seed: int = 0) -> None:
+    def __init__(
+        self, path_model: pathmc.PathModel, seed: int = 0, n_starts: int = 4
+    ) -> None:
         model = path_model._pymc_model
         self.model = model
         self.path_model = path_model
@@ -81,13 +83,7 @@ class MLFit:
         loglik = model.logp(vars=model.observed_RVs, jacobian=False)
         grads = pt.grad(loglik, value_vars)
         fn = model.compile_fn([loglik, *grads], inputs=value_vars, point_fn=False)
-        start = model.initial_point()
-        rng = np.random.default_rng(seed)
-        for name in start:
-            if name.startswith("rescov_load"):
-                # The likelihood gradient vanishes when both loadings are 0.
-                start[name] = start[name] + 0.5 + 0.1 * rng.random(start[name].shape)
-        info = DictToArrayBijection.map(start).point_map_info
+        info = DictToArrayBijection.map(model.initial_point()).point_map_info
         self._info = info
 
         def _unpack(x):
@@ -99,14 +95,36 @@ class MLFit:
             grad = np.concatenate([np.ravel(g) for g in out[1:]])
             return -float(out[0]), -grad
 
-        x0 = DictToArrayBijection.map(start).data
-        result = optimize.minimize(
-            objective,
-            x0,
-            jac=True,
-            method="L-BFGS-B",
-            options={"maxiter": 20_000, "maxfun": 40_000, "gtol": 1e-9, "ftol": 1e-15},
-        )
+        # The shared-cause loadings make the surface multimodal (a pair's
+        # covariance can collapse onto a loading's boundary), so keep the
+        # best of several starts.
+        rng = np.random.default_rng(seed)
+        result = None
+        for _ in range(n_starts):
+            start = model.initial_point()
+            for name in start:
+                if name.startswith("rescov_load"):
+                    # The likelihood gradient vanishes when both loadings are 0.
+                    start[name] = start[name] + 0.5 + rng.random(start[name].shape)
+                if name.startswith("lambda_marker_"):
+                    # A raw anchor of 0 switches its factor off (c_f = 0),
+                    # where the gradient of every loading on it vanishes too.
+                    start[name] = start[name] + 1.0 + rng.random(start[name].shape)
+            trial = optimize.minimize(
+                objective,
+                DictToArrayBijection.map(start).data,
+                jac=True,
+                method="L-BFGS-B",
+                options={
+                    "maxiter": 20_000,
+                    "maxfun": 40_000,
+                    "gtol": 1e-9,
+                    "ftol": 1e-15,
+                },
+            )
+            if result is None or trial.fun < result.fun:
+                result = trial
+        assert result is not None
         self.result = result
         self.loglik = -float(result.fun)
         point = _unpack(result.x)

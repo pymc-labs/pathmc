@@ -31,9 +31,11 @@ the factor covariances, disturbances and residual covariances. The
 observed rows of ``mu`` and ``Sigma`` give one multivariate normal per data
 row.
 
-The parameters carry the same names as in the conditional model, so a
-posterior from either formulation drives the conditional generative model
-for ``do()`` and ``simulate()``. :func:`implied_moments` broadcasts over
+``A`` and ``S`` are built from the raw parameters, with every factor at
+unit (disturbance) variance; the reported parameters are Deterministics of
+them (see :mod:`pathmc.factor_scale`). Both carry the same names as in the
+conditional model, so a posterior from either formulation drives the
+conditional generative model for ``do()`` and ``simulate()``. :func:`implied_moments` broadcasts over
 leading axes so a group axis (multi-group models) can be added without
 changing it.
 """
@@ -47,8 +49,14 @@ import narwhals.stable.v1 as nw
 import numpy as np
 import pymc as pm
 
+from pathmc.factor_scale import FactorScales
 from pathmc.graph import GraphInfo
-from pathmc.measurement import sign_anchors, unit_variance_factors
+from pathmc.measurement import (
+    factor_anchors,
+    rescaled_equations,
+    sign_anchors,
+    unit_variance_factors,
+)
 from pathmc.parse import Spec
 
 __all__: list[str] = []
@@ -246,15 +254,16 @@ def compile_marginal(
 
     from pathmc.compile import (
         LKJResidual,
+        _create_beta,
         _create_prior_var,
         _reject_unit_variance_pairs,
+        emit_rescov_corr,
         emit_shared_cause,
-        exogenous_factor_covariance,
+        factor_block_correlations,
         get_free_predictor_columns,
         predictor_coordinate,
-        sign_anchor_loadings,
+        scale_layout,
     )
-    from pathmc.priors import _ensure_dims
 
     check_marginal_support(spec, graph_info, families, data)
     layout = ram_layout(graph_info)
@@ -262,6 +271,7 @@ def compile_marginal(
     cov_index = {v: k for k, v in enumerate(layout.covariates)}
     unit = unit_variance_factors(spec)
     anchors = sign_anchors(spec)
+    rescaled = rescaled_equations(spec)
     _reject_unit_variance_pairs(graph_info, unit)
 
     coords: dict[str, Any] = {
@@ -286,7 +296,8 @@ def compile_marginal(
             pm.Data(v, np.asarray(data[v].to_numpy(), dtype=float))
             for v in layout.covariates
         ]
-        loadings = sign_anchor_loadings(anchors, priors) if anchors else {}
+        scales = FactorScales(factor_anchors(spec), priors)
+        scales.emit_reported_scales()
 
         paths: list[tuple[int, int, Any]] = []
         effects: list[tuple[int, int, Any]] = []
@@ -295,17 +306,17 @@ def compile_marginal(
             cols = free_cols[reg.lhs]
             beta: Any = None
             if cols:
-                beta = _ensure_dims(
-                    priors[f"beta_{reg.lhs}"], f"{reg.lhs}_predictors"
-                ).create_variable(f"beta_{reg.lhs}")
+                beta = _create_beta(reg.lhs, cols, priors, scales, rescaled)
+                if reg.lhs in rescaled:
+                    beta = model[f"beta_{reg.lhs}_raw"]
             i = index[reg.lhs]
             if "Intercept" in cols:
                 intercepts.append((i, beta[cols.index("Intercept")]))
             for term in reg.terms:
-                if term.fixed_value is not None:
-                    coef: Any = term.fixed_value
-                elif term.variable in anchors.get(reg.lhs, set()):
-                    coef = loadings[term.variable]
+                if scales.is_anchor_term(reg.lhs, term.variable):
+                    coef: Any = scales.raw[term.variable]
+                elif term.fixed_value is not None:
+                    coef = scales.raw_fixed(reg.lhs, term.variable, term.fixed_value)
                 else:
                     coef = beta[cols.index(predictor_coordinate(reg, term))]
                 if term.variable in index:
@@ -321,25 +332,22 @@ def compile_marginal(
             covered.update(members)
             return pt.set_subtensor(S[idx[:, None], idx[None, :]], block)
 
-        scales, factor_blocks = exogenous_factor_covariance(graph_info, unit, priors)
-        for factor, sd in scales.items():
-            S = _place([factor], pt.reshape(sd**2, (1, 1)))
-        for members, chol in factor_blocks:
-            S = _place(members, chol @ chol.T)
+        for members, corr in factor_block_correlations(graph_info, scales):
+            S = _place(members, corr)
         for block in graph_info.residual_blocks:
             members = sorted(block)
             chol = LKJResidual().cholesky(members, priors)
             S = _place(members, chol @ chol.T)
         shared_cause = None
         if graph_info.residual_pairs:
-            shared_cause = emit_shared_cause(graph_info.residual_pairs, priors)
+            shared_cause = emit_shared_cause(graph_info.residual_pairs, priors, scales)
             for block in graph_info.pair_blocks:
                 members = sorted(block)
                 S = _place(members, shared_cause.covariance(members, priors))
         for var in layout.variables:
             if var in covered:
                 continue
-            if var in unit:
+            if var in scales.latent_factors:
                 variance: Any = 1.0
             elif var in graph_info.latent and var not in graph_info.latent_factors:
                 if families.get(var, "gaussian") != "latent_normal":
@@ -372,10 +380,11 @@ def compile_marginal(
             dims=("sem_rows", "sem_vars"),
         )
         if shared_cause is not None:
-            pm.Deterministic(
-                "rescov_corr", shared_cause.correlations(), dims="rescov_pairs"
-            )
+            emit_rescov_corr(shared_cause, scales)
     model._pathmc_ram_layout = layout
+    model._pathmc_scale_layout = scale_layout(
+        scales, rescaled, model.coords, graph_info
+    )
     return model
 
 

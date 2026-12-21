@@ -209,70 +209,59 @@ def _column_sd(data: Any | None, column: str) -> float:
 
 
 def _add_measurement_priors(spec: Spec, priors: PriorConfig, data: Any | None) -> None:
-    """Add factor and residual-pair priors on each indicator's own scale.
+    """Add raw factor-scale and residual-pair priors on each indicator's scale.
 
-    Residual and factor scales follow the observed SDs so indicators
-    measured in different units get comparable prior support. A factor's
-    scale follows its marker indicator. Factors whose variance is fixed at 1
-    have no ``sigma_{factor}``.
+    Factors are sampled with unit (disturbance) variance and an unrestricted
+    anchor loading (see :mod:`pathmc.factor_scale`), so the priors here are
+    on that raw scale: ``lambda_marker_{factor}_raw`` is the anchor's loading
+    on a unit-variance factor, scaled by the anchor's observed SD, and
+    ``beta_{var}_raw`` replaces ``beta_{var}`` in every equation whose
+    coefficients are rescaled. No factor has a ``sigma_{factor}`` prior.
+    Residual scales follow the observed SDs so indicators measured in
+    different units get comparable prior support.
     """
+    from pathmc.factor_scale import RAW_SUFFIX
     from pathmc.graph import build_graph
     from pathmc.measurement import (
+        factor_anchors,
         measurement_info,
+        rescaled_equations,
         sem_variables,
-        sign_anchors,
-        unit_variance_factors,
     )
 
     info = measurement_info(spec)
     factors = set(info.latent_factors)
-    unit = unit_variance_factors(spec)
     observed = sem_variables(spec) - factors
     for var in observed:
         key = f"sigma_{var}"
         if key in priors:
             priors[key] = Prior("HalfNormal", sigma=_column_sd(data, var))
-
-    def _marker(factor: str) -> str | None:
-        for reg in spec.regressions:
-            for term in reg.terms:
-                if term.variable == factor and term.fixed_value is not None:
-                    if reg.lhs in info.indicators[factor]:
-                        return reg.lhs
-        return None
-
-    def _factor_sd(factor: str) -> float:
-        marker = _marker(factor)
-        if marker is None:
-            return 1.0
-        if marker in factors:
-            return _factor_sd(marker)
-        return _column_sd(data, marker)
-
-    for factor in info.latent_factors:
-        key = f"sigma_{factor}"
-        if factor in unit:
-            priors.pop(key, None)
-        else:
-            priors[key] = Prior("HalfNormal", sigma=_factor_sd(factor))
-    for anchor, signed in sign_anchors(spec).items():
-        for factor in signed:
-            priors[f"lambda_marker_{factor}"] = Prior(
-                "HalfNormal",
-                sigma=_factor_sd(anchor)
-                if anchor in factors
-                else _column_sd(data, anchor),
-            )
+    for factor in factors:
+        priors.pop(f"sigma_{factor}", None)
+    for lhs in rescaled_equations(spec):
+        if f"beta_{lhs}" in priors:
+            priors[f"beta_{lhs}{RAW_SUFFIX}"] = priors.pop(f"beta_{lhs}")
 
     def _sd(var: str) -> float:
-        return _factor_sd(var) if var in factors else _column_sd(data, var)
+        return 1.0 if var in factors else _column_sd(data, var)
+
+    for factor, anchor in factor_anchors(spec).items():
+        # A factor anchor relates two unit-variance factors; a standardised
+        # loading near 1 needs a raw loading of 2 or more.
+        sd = 2.0 if anchor.indicator in factors else _sd(anchor.indicator)
+        priors[f"lambda_marker_{factor}{RAW_SUFFIX}"] = Prior("Normal", mu=0, sigma=sd)
 
     graph = build_graph(spec)
     if graph.residual_pairs:
         scales = [float(np.sqrt(_sd(a) * _sd(b))) for a, b in graph.residual_pairs]
         sigma: Any = scales[0] if len(set(scales)) == 1 else np.asarray(scales)
-        priors["rescov_load_a"] = Prior("HalfNormal", sigma=sigma, dims="rescov_pairs")
-        priors["rescov_load_b"] = Prior(
+        suffix = (
+            RAW_SUFFIX if any({a, b} & factors for a, b in graph.residual_pairs) else ""
+        )
+        priors[f"rescov_load_a{suffix}"] = Prior(
+            "HalfNormal", sigma=sigma, dims="rescov_pairs"
+        )
+        priors[f"rescov_load_b{suffix}"] = Prior(
             "Normal", mu=0, sigma=sigma, dims="rescov_pairs"
         )
 
@@ -306,9 +295,16 @@ def merge_priors(
     unknown = set(overrides) - set(defaults)
     if unknown:
         valid = sorted(defaults.keys())
+        raw = sorted(k for k in valid if k.endswith("_raw"))
+        hint = (
+            f" Measurement-model parameters are sampled on the unit-factor "
+            f"scale, so their priors use the raw names: {raw}."
+            if raw
+            else ""
+        )
         raise ValueError(
             f"Unknown prior key(s): {sorted(unknown)}. "
-            f"Valid keys for this model: {valid}"
+            f"Valid keys for this model: {valid}.{hint}"
         )
 
     merged = dict(defaults)

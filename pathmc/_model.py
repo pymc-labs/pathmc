@@ -3804,7 +3804,26 @@ def _public_param_name(gen_model: pm.Model, name: str) -> str:
     for centered, (offset_name, _, _) in _noncentered_mapping(gen_model).items():
         if name == offset_name:
             return centered
+    layout = getattr(gen_model, "_pathmc_scale_layout", None)
+    if layout is not None:
+        return layout.reported_names().get(name, name)
     return name
+
+
+def _realize_factor_scales(
+    gen_model: pm.Model, params: dict[str, Any]
+) -> dict[str, Any]:
+    """Turn reported measurement-model parameters into the raw ones sampled.
+
+    ``simulate()`` takes reported loadings, factor SDs and correlations; the
+    model samples them on the unit-factor scale (:mod:`pathmc.factor_scale`).
+    """
+    from pathmc.factor_scale import raw_params
+
+    layout = getattr(gen_model, "_pathmc_scale_layout", None)
+    if layout is None:
+        return params
+    return raw_params(params, layout)
 
 
 def _realize_noncentered_params(
@@ -4133,6 +4152,7 @@ def simulate(
         all_rv_names - endo_rv_names - innovation_rv_names - block_joint_rvs
     )
 
+    params = _realize_factor_scales(gen_model, params)
     params, singular_values = _realize_noncentered_params(gen_model, params)
 
     missing = param_rv_names - set(params.keys())
@@ -4531,4 +4551,12 @@ def simulate_params_template(
         _record(rv.name, rv)
     for centered in mapping:
         _record(centered, gen_model[centered])
+    layout = getattr(gen_model, "_pathmc_scale_layout", None)
+    if layout is not None:
+        # Measurement models sample raw, unit-factor-scale parameters; the
+        # template lists the reported ones simulate() takes instead.
+        for raw_name, reported in layout.reported_names().items():
+            template.pop(raw_name, None)
+            node = gen_model[reported if reported in gen_model.named_vars else raw_name]
+            _record(reported, node)
     return template

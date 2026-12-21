@@ -411,6 +411,9 @@ class SharedCauseResidual:
         vectors.
     load_a, load_b : tensor, shape (n_pairs,)
         The shared-cause loadings.
+    unit_members : set[str], optional
+        Members whose unique SD is fixed at 1 rather than sampled: factors,
+        whose disturbances are built on the unit-variance (raw) scale.
     """
 
     def __init__(
@@ -418,10 +421,12 @@ class SharedCauseResidual:
         pairs: list[tuple[str, str]],
         load_a: Any,
         load_b: Any,
+        unit_members: set[str] | None = None,
     ) -> None:
         self.pairs = list(pairs)
         self.load_a = load_a
         self.load_b = load_b
+        self.unit_members = set(unit_members or ())
         self.covariances: dict[str, tuple[list[str], Any]] = {}
 
     def _block_pairs(self, block_vars: list[str]) -> list[int]:
@@ -433,7 +438,9 @@ class SharedCauseResidual:
         import pytensor.tensor as pt
 
         sigmas = pt.stack([
-            pt.as_tensor_variable(prior.create_variable(f"sigma_{var}"))
+            pt.constant(1.0)
+            if var in self.unit_members
+            else pt.as_tensor_variable(prior.create_variable(f"sigma_{var}"))
             for var, prior in zip(
                 block_vars, _sigma_priors(block_vars, priors), strict=True
             )
