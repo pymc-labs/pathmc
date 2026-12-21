@@ -134,13 +134,23 @@ Pass `diagnostics=False` to drop the r-hat and ESS columns, `decimals=` to set t
 
 std.all is lavaan's completely standardised solution: a coefficient times `sd(predictor) / sd(outcome)`, a covariance divided by both SDs, and a variance divided by the total variance. Every SD is model-implied, for factors and indicators alike, and std.all is computed per draw. `m.standardized()` reports std.all for the labeled terms of a measurement model.
 
+### Residual correlations
+
+`m.residual_correlations()` shows where a model fits badly. Each entry is an observed correlation minus the correlation the model implies, averaged over the posterior (lavaan's `lavResiduals()` convention). A large positive entry means two variables move together more than the model allows, a common sign of a missing loading or residual covariance; `kind="draws"` returns the residuals of every draw. Plotted as a heatmap, it usually says more than any single fit index: see the [Holzinger and Swineford example](../docs/examples/latent-variables/cfa_holzinger_swineford.qmd).
+
+```python
+resid = m.residual_correlations()  # square DataFrame
+resid.where(resid.abs() > 0.1)  # the pairs the model misses
+```
+
 ### Fit measures
 
-`m.fit_measures()` computes, for every posterior draw, the model-implied moments and four measures:
+`m.fit_measures()` computes, for every posterior draw, the model-implied moments and five measures:
 
 - `chi2`: lavaan's maximum likelihood test statistic against the saturated model;
 - `chi2_rep`: the same statistic for a dataset replicated from that draw;
 - `srmr`: the standardised root mean square residual of the covariances;
+- `crmr`: the correlation root mean square residual, which compares correlations and so leaves out the variances;
 - `brmsea`: the Bayesian RMSEA of @hoofs2018brmsea.
 
 The posterior predictive p-value `ppp` is the share of draws with `chi2_rep >= chi2`. A value near 0 says the observed data fit worse than data the model generates itself, and values near 0.5 show no detectable misfit.
@@ -153,7 +163,9 @@ fit.summary()
 
 The posterior mean of `chi2` is not lavaan's chi-square. lavaan evaluates the statistic at the ML estimate, where it is smallest; a posterior draw sits away from that point, so the posterior mean runs larger, by roughly the number of free parameters in a large sample. Judge the fit by the PPP, which compares each draw's `chi2` with a replicate at the same draw, not by the size of `chi2`.
 
-The posterior SRMR and BRMSEA include parameter uncertainty, so they run larger than lavaan's ML values, especially in small samples. Compare them across models fitted to the same data, not with lavaan's cut-offs. The BRMSEA uses the free-parameter count as its effective number of parameters; pass `p_d=` to use another value.
+Each draw's `srmr` and `crmr` also count how far that draw sits from the centre of the posterior, so their posterior means run above lavaan's ML values, especially in small samples. `srmr_mean` and `crmr_mean` average the residuals over the draws first and then take the root mean square; at the ML estimate they equal lavaan's `srmr` and `crmr`. `sem_report()` shows `crmr_mean`, because the variances, whose posterior is wide in small samples, do not enter it. On the Political Democracy data (75 countries) the mean of the per-draw SRMR is 0.16 with or without Bollen's correlated errors, while `crmr_mean` falls from 0.061 to 0.050 (lavaan's CRMR for Bollen's model: 0.049). Some texts average the correlation residuals over all `p(p + 1) / 2` elements, counting the zero diagonal; that value is `crmr_mean * sqrt((p - 1) / (p + 1))` for `p` observed variables.
+
+The BRMSEA includes parameter uncertainty too, so it runs larger than lavaan's RMSEA. Compare it across models fitted to the same data, not with lavaan's cut-offs. The BRMSEA uses the free-parameter count as its effective number of parameters; pass `p_d=` to use another value.
 
 To compare models, use LOO on the marginal likelihood. `fit()` returns the posterior, so `az.compare({"a": m1.fit(), "b": m2.fit()}, var_name="sem_obs")` ranks two models fitted to the same data. LOO is reported only for the marginal formulation. The conditional formulation's pointwise likelihood conditions on sampled factor scores, so it scores reconstruction of the data rather than prediction of new rows.
 

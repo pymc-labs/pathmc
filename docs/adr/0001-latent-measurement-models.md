@@ -40,7 +40,7 @@ Covarying exogenous factors form an implicit block, as in lavaan's `auto.cov.lv.
 
 ### 5. Outputs are computed from reported parameters in NumPy
 
-`parameter_table()`, `sem_report()`, `fit_measures()`, `implied_moments()`, `total_effects()` and `factor_scores()` rebuild the reported-scale RAM matrices for each draw. They give the same answer for either formulation and are checked against lavaan's published ML output, using the ML optimum as a one-draw posterior. Fit measures are per draw: lavaan's ML chi-square, the posterior predictive p-value, SRMR and the BRMSEA of Hoofs et al. (2018). std.all uses model-implied SDs throughout.
+`parameter_table()`, `sem_report()`, `fit_measures()`, `implied_moments()`, `total_effects()` and `factor_scores()` rebuild the reported-scale RAM matrices for each draw. They give the same answer for either formulation and are checked against lavaan's published ML output, using the ML optimum as a one-draw posterior. Fit measures are per draw: lavaan's ML chi-square, the posterior predictive p-value, SRMR, CRMR and the BRMSEA of Hoofs et al. (2018). Per-draw residual measures grow with parameter uncertainty, so SRMR and CRMR are also reported at the posterior-mean residuals, which equal lavaan's values at the ML point. The report shows the posterior-mean CRMR, which leaves out the variances. std.all uses model-implied SDs throughout.
 
 ## Consequences
 

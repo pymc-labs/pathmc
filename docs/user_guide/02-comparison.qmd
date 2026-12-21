@@ -79,7 +79,7 @@ pathmc's `do()` operator answers *"what would happen if I intervened?"* by simul
 
 [semopy](https://semopy.com/) is the closest methodological relative to pathmc — it implements structural equation modeling in Python with a lavaan-inspired syntax.
 If you're coming from R's lavaan, semopy will feel immediately familiar.
-Both fit CFA and full SEM. semopy estimates them by ML, DWLS and other frequentist methods and reports the classical fit indices (CFI, TLI, RMSEA and others). pathmc fits them in PyMC and reports the Bayesian counterparts: a posterior predictive p-value, the posterior SRMR and BRMSEA, and LOO.
+Both fit CFA and full SEM. semopy estimates them by ML, DWLS and other frequentist methods and reports the classical fit indices (CFI, TLI, RMSEA and others). pathmc fits them in PyMC and reports the Bayesian counterparts: a posterior predictive p-value, SRMR and CRMR, the BRMSEA, and LOO.
 
 **Choose semopy when** you need frequentist estimation, the classical fit indices and their cut-offs, or multi-group models.
 
