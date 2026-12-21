@@ -1053,6 +1053,7 @@ def compile_to_pymc(
                 )
             else:
                 mu_est = mu_gen
+            shares_gen_mean = mu_est is mu_gen
 
             if (
                 has_random_intercepts
@@ -1092,6 +1093,14 @@ def compile_to_pymc(
                 structural_means[var] = mu_det
 
             rv = _emit_free_rv(var, mu_est, family, latent, sparse_data, priors)
+            if var in latent and family != "latent_normal":
+                # do() on a deterministic latent replaces a named node, so
+                # descendants must read that node rather than the bare tensor.
+                rv = (
+                    mu_det
+                    if shares_gen_mean
+                    else pm.Deterministic(f"pathmc_latent_{var}", mu_est)
+                )
             if family in ("bernoulli", "poisson", "negbinomial"):
                 endogenous_rvs[var] = pt.cast(rv, "float64")
             else:

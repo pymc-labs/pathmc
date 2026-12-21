@@ -1839,8 +1839,14 @@ def run_do_pymc(
             mu_name = f"mu_{var}"
             if mu_name in gen_model.named_vars:
                 keys.append(mu_name)
+        elif var in latent and families.get(var, "gaussian") == "latent_normal":
+            # Descendants read the stochastic latent's own RV, not mu_{var}.
+            keys.append(var)
         elif var in latent or var in block_vars:
             keys.append(f"mu_{var}")
+            latent_node = f"pathmc_latent_{var}"
+            if var in latent and latent_node in gen_model.named_vars:
+                keys.append(latent_node)
         else:
             keys.append(var)
         arr = _scale_cross_section_intervention(
