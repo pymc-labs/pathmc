@@ -631,6 +631,16 @@ class PathModel:
                 f"m = pathmc.model(spec, data=df)"
             )
 
+    def _reject_measurement_model(self, method_name: str) -> None:
+        """Raise for a method that does not yet account for latent factors."""
+        if self._graph_info.latent_factors:
+            raise NotImplementedError(
+                f"{method_name}() is not supported for measurement models (=~) "
+                "yet: it assumes every variable without an equation is "
+                "observed. Use do() for interventional queries, or fit the "
+                f"structural part without '=~' to run {method_name}()."
+            )
+
     def _require_fitted(self, method_name: str) -> xr.DataTree:
         """Return the posterior DataTree, or raise if not fitted.
 
@@ -2134,6 +2144,7 @@ class PathModel:
             Verdict (``.falsified``, ``.falsifiable``), permutation
             p-values, per-test local violations, and a ``.plot()`` helper.
         """
+        self._reject_measurement_model("falsify")
         self._require_data("falsify")
         assert self._data is not None
         return _falsify_graph(
@@ -2274,6 +2285,7 @@ class PathModel:
         NotImplementedError
             If the model is a panel model (not yet supported).
         """
+        self._reject_measurement_model("refute_placebo")
         self._require_fitted("refute_placebo")
         return _refute_placebo(
             self,
@@ -2699,6 +2711,7 @@ class PathModel:
         NotImplementedError
             If the model is a panel model.
         """
+        self._reject_measurement_model("counterfactual")
         idata = self._require_fitted("counterfactual")
         if self._panel_info is not None:
             raise NotImplementedError(
@@ -3063,6 +3076,7 @@ class PathModel:
         ValueError
             If the ranges are invalid or ``n_grid < 2``.
         """
+        self._reject_measurement_model("sensitivity")
         self._require_fitted("sensitivity")
 
         all_vars = self._graph_info.exogenous | self._graph_info.endogenous
@@ -3398,7 +3412,43 @@ def _prepare_measurement_model(
     merged = dict(families or {})
     for factor in endogenous_factors(spec):
         merged.setdefault(factor, "latent_normal")
-    return expand_measurements(spec, identification), merged
+    expanded = expand_measurements(spec, identification)
+    _reject_nonlinear_factor_terms(expanded)
+    return expanded, merged
+
+
+def _reject_nonlinear_factor_terms(spec: Spec) -> None:
+    """Raise for a factor inside a nonlinear term or a categorical factor equation.
+
+    Interactions and transforms of a factor make its indicators nonlinear in
+    the factor, and a factor equation has no intercept to anchor a
+    categorical baseline. Neither is supported in v1.
+    """
+    factors = {m.factor for m in spec.measurements}
+    for reg in spec.regressions:
+        for term in reg.terms:
+            if reg.lhs in factors and term.categorical is not None:
+                raise NotImplementedError(
+                    f"The equation of factor '{reg.lhs}' has the categorical "
+                    f"predictor '{term.variable}', which is not supported yet. "
+                    "Encode it as numeric indicator columns."
+                )
+            if (
+                term.interaction_of is None
+                and term.transform is None
+                and (term.basis is None and term.lag_of is None)
+            ):
+                continue
+            touched = sorted(set(_scan_term_base_vars(term)) & factors)
+            if term.basis is not None and term.basis.variable in factors:
+                touched.append(term.basis.variable)
+            if touched:
+                raise NotImplementedError(
+                    f"The '{reg.lhs}' equation uses factor(s) {touched} inside "
+                    f"'{term.variable}', a nonlinear term. Latent interactions "
+                    "and transforms of factors are not supported yet; use the "
+                    "factor as a plain term."
+                )
 
 
 def model(

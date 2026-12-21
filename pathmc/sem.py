@@ -82,9 +82,7 @@ def ram_layout(graph_info: GraphInfo) -> RAMLayout:
     """Stack the model's variables in topological order."""
     order = graph_info.topological_order
     variables = tuple(
-        v
-        for v in order
-        if v in graph_info.endogenous or v in graph_info.latent_factors
+        v for v in order if v in graph_info.endogenous or v in graph_info.latent_factors
     )
     observed = tuple(v for v in variables if v not in graph_info.latent)
     covariates = tuple(
@@ -159,7 +157,9 @@ def check_marginal_support(
                 f"likelihood needs complete rows. {hint} It imputes them. Or "
                 "drop the incomplete rows."
             )
-    clashes = sorted(RESERVED_NAMES & (set(data.columns) | set(graph_info.topological_order)))
+    clashes = sorted(
+        RESERVED_NAMES & (set(data.columns) | set(graph_info.topological_order))
+    )
     if clashes:
         raise ValueError(
             f"{clashes} are reserved for the marginal likelihood. Rename the "
@@ -387,5 +387,7 @@ def _fill(shape: tuple[int, ...], entries: list[tuple[Any, Any]]) -> Any:
     if not entries:
         return out
     positions = list(zip(*[np.atleast_1d(pos) for pos, _ in entries], strict=True))
-    values = pt.stack([pt.cast(pt.as_tensor_variable(v), "float64") for _, v in entries])
+    values = pt.stack([
+        pt.cast(pt.as_tensor_variable(v), "float64") for _, v in entries
+    ])
     return pt.set_subtensor(out[tuple(np.asarray(p) for p in positions)], values)

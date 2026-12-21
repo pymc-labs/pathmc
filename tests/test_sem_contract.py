@@ -98,10 +98,38 @@ class TestRejections:
             pathmc.model(SEM, data=df, families={"y3": "bernoulli"})
 
     def test_nonlinear_term_needs_conditional(self):
-        spec = "F1 =~ y1 + y2 + y3\nz ~ F1 + x + F1:x"
-        df = _frame(columns=("y1", "y2", "y3", "z", "x"))
+        spec = "F1 =~ y1 + y2 + y3\nz ~ F1 + x + x:w"
+        df = _frame(columns=("y1", "y2", "y3", "z", "x", "w"))
         with pytest.raises(NotImplementedError, match="interaction"):
             pathmc.model(spec, data=df)
+        pathmc.model(spec, data=df, formulation="conditional")
+
+    @pytest.mark.parametrize(
+        "equation", ["z ~ F1 + x + F1:x", "z ~ logistic_saturation(F1, lam=l)"]
+    )
+    def test_nonlinear_factor_term_rejected(self, equation):
+        spec = f"F1 =~ y1 + y2 + y3\n{equation}"
+        with pytest.raises(NotImplementedError, match="nonlinear term"):
+            pathmc.model(spec, formulation="conditional")
+
+    def test_categorical_predictor_of_factor_rejected(self):
+        spec = "F1 =~ y1 + y2 + y3\nF1 ~ C(region)"
+        with pytest.raises(NotImplementedError, match="categorical"):
+            pathmc.model(spec)
+
+    @pytest.mark.parametrize(
+        ("method", "kwargs"),
+        [
+            ("falsify", {}),
+            ("refute_placebo", {"outcome": "y7", "treatment": "x"}),
+            ("sensitivity", {"outcome": "y7", "treatment": "x"}),
+            ("counterfactual", {"evidence": {}, "do": {"x": 1.0}}),
+        ],
+    )
+    def test_methods_without_factor_support(self, method, kwargs):
+        m = pathmc.model(SEM, data=_frame())
+        with pytest.raises(NotImplementedError, match=f"{method}\\(\\) is not"):
+            getattr(m, method)(**kwargs)
 
     def test_formulation_without_measurement_model(self):
         with pytest.raises(ValueError, match="no '=~'"):
