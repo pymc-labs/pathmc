@@ -100,3 +100,29 @@ def test_predictive_do_on_dem60_leaves_ind60_alone(fitted):
     for indicator in ("x1", "x2", "x3"):
         sd = float(np.std(base._ds[indicator].values))
         assert abs(moved.mean(indicator) - base.mean(indicator)) < 0.1 * sd
+
+
+def test_total_effects_match_the_oracle_and_do(fitted):
+    """``total_effects()`` agrees with ``(I - B)^-1`` and with ``ate()``."""
+    totals = fitted.total_effects()
+    oracle = _total_effects(fitted)
+    for i, outcome in enumerate(FACTORS):
+        for j, cause in enumerate(FACTORS[:i]):
+            np.testing.assert_allclose(
+                totals.sel(outcome=outcome, cause=cause).to_numpy().reshape(-1),
+                oracle[:, i, j],
+                rtol=1e-10,
+            )
+    result = fitted.ate("y7", "dem60", values=(LO, HI))
+    per_unit = totals.sel(outcome="y7", cause="dem60").to_numpy().reshape(-1)
+    np.testing.assert_allclose(
+        float(np.mean(result.draws())), (HI - LO) * float(np.mean(per_unit)), rtol=1e-6
+    )
+
+
+def test_report_runs_on_either_formulation(fitted):
+    report = fitted.sem_report(random_seed=0)
+    assert report.header["Formulation"] == fitted._formulation
+    assert ("LOO ELPD" in report.header) == (fitted._formulation == "marginal")
+    paths = report.table[report.table["section"] == "Regressions"]
+    assert len(paths) == 3

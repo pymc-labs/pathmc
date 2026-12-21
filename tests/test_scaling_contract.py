@@ -476,6 +476,13 @@ PUBLIC_METHOD_CONTRACTS = {
         "comparisons": "business-diff-or-dimensionless-ratio",
         "slopes": "kind-dependent",
         "datagrid": "business",
+        # Measurement models (=~) reject scaling=, so these read data units.
+        "parameter_table": "unscaled",
+        "fit_measures": "unscaled",
+        "implied_moments": "unscaled",
+        "total_effects": "unscaled",
+        "factor_scores": "unscaled",
+        "sem_report": "unscaled",
     }.items()
 }
 

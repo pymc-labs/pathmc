@@ -115,3 +115,21 @@ def test_conditional_hs1939_runs_and_scores_every_row():
         draws = post[f"beta_{indicator}"].sel({f"{indicator}_predictors": factor})
         assert np.all(np.isfinite(draws.values))
     assert post["visual"].shape[-1] == 301
+
+
+def test_hs1939_fails_the_posterior_predictive_check(hs_marginal):
+    """lavaan rejects this CFA (chi-square 85.3 on 24 df); so should the PPP."""
+    measures = hs_marginal.fit_measures(random_seed=0)
+    assert measures.df == 24
+    assert measures.ppp < 0.01
+
+
+def test_political_democracy_residual_covariances_improve_the_ppp():
+    """Bollen's correlated errors fix the misfit of the plain three-factor SEM."""
+    plain = "\n".join(line for line in PD_SPEC.splitlines() if "~~" not in line)
+    with_pairs = _fit(PD_SPEC, "political_democracy.csv", "marginal", 3)
+    without = _fit(plain, "political_democracy.csv", "marginal", 3)
+    ppp_with = with_pairs.fit_measures(random_seed=0).ppp
+    ppp_without = without.fit_measures(random_seed=0).ppp
+    assert ppp_with > ppp_without
+    assert ppp_with > 0.05

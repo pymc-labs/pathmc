@@ -26,6 +26,13 @@ default ``sem()``/``cfa()`` settings, ML, N-divisor covariance):
 
 lavaan prints three decimals. Residual covariances are compared as the
 implied covariance, not the raw shared-cause loadings, which lie on a ridge.
+
+The optimum also drives :mod:`pathmc.sem_results` as a one-draw posterior:
+its test statistic, degrees of freedom, SRMR and ``std.all`` column are
+compared with the same pages (``summary(fit, standardized = TRUE)`` and
+``fit_measures = TRUE``). lavaan counts no intercepts for these models (no
+mean structure); pathmc's count adds one per indicator and its moment count
+adds the means, so the degrees of freedom agree.
 """
 
 from __future__ import annotations
@@ -34,10 +41,12 @@ import numpy as np
 import pandas as pd
 import pytensor.tensor as pt
 import pytest
+import xarray as xr
 from pymc.blocking import DictToArrayBijection, RaveledVars
 from scipy import optimize, stats
 
 import pathmc
+from pathmc import sem_results
 from pathmc.paths import data_dir
 
 HOLZINGER = """
@@ -159,6 +168,41 @@ class MLFit:
         sd = [float(self.values[f"sigma_{f}"]) for f in members]
         return float(self.values[f"chol_{block}_corr"][i, j] * sd[i] * sd[j])
 
+    def posterior(self) -> xr.Dataset:
+        """The optimum as a posterior with one chain and one draw."""
+        dims = self.model.named_vars_to_dims
+        data = {}
+        for name, value in self.values.items():
+            value = np.asarray(value)
+            own = dims.get(name)
+            own = (
+                tuple(own)
+                if own
+                else tuple(f"{name}_dim_{i}" for i in range(value.ndim))
+            )
+            data[name] = (("chain", "draw", *own), value[None, None])
+        coords = {k: list(v) for k, v in self.model.coords.items() if v is not None}
+        return xr.Dataset(data, coords={**coords, "chain": [0], "draw": [0]})
+
+    def matrices(self) -> sem_results.SEMMatrices:
+        m = self.path_model
+        return sem_results.sem_matrices(
+            m._spec, m._graph_info, self.posterior(), m._data, m._families
+        )
+
+    def table(self) -> pd.DataFrame:
+        m = self.path_model
+        rows = sem_results.parameter_rows(
+            m._spec, m._graph_info, self.posterior(), self.matrices()
+        )
+        return sem_results.parameter_frame(rows).set_index(["lhs", "op", "rhs"])
+
+    def fit_measures(self) -> sem_results.FitMeasures:
+        m = self.path_model
+        return sem_results.fit_measures(
+            m._spec, m._graph_info, self.matrices(), m._data, random_seed=0
+        )
+
     def chi_square(self) -> float:
         """Likelihood-ratio statistic against the saturated model, as lavaan."""
         y = self.path_model._data.to_pandas()[
@@ -247,6 +291,13 @@ class TestHolzingerSwineford:
     def test_residual_variances(self, holzinger, indicator, reference):
         _close(holzinger.residual_cov(indicator, indicator), reference)
 
+    def test_fit_measures(self, holzinger):
+        measures = holzinger.fit_measures()
+        assert abs(float(measures.chi2[0, 0]) - 85.306) < 2e-3
+        assert measures.df == 24
+        assert measures.n_free == 21 + 9
+        assert abs(float(measures.srmr[0, 0]) - 0.065) <= 5e-4 + 1e-9
+
 
 class TestPoliticalDemocracy:
     def test_converged(self, political_democracy):
@@ -307,6 +358,54 @@ class TestPoliticalDemocracy:
         sd = float(political_democracy.values[f"sigma_{factor}"])
         _close(sd**2, reference)
 
+    def test_fit_measures(self, political_democracy):
+        measures = political_democracy.fit_measures()
+        assert abs(float(measures.chi2[0, 0]) - 38.125) < 2e-3
+        assert measures.df == 35
+        assert measures.n_free == 31 + 11
+
+    @pytest.mark.parametrize(
+        ("lhs", "op", "rhs", "reference"),
+        [
+            ("ind60", "=~", "x1", 0.920),
+            ("ind60", "=~", "x2", 0.973),
+            ("ind60", "=~", "x3", 0.872),
+            ("dem60", "=~", "y1", 0.850),
+            ("dem60", "=~", "y2", 0.717),
+            ("dem60", "=~", "y3", 0.722),
+            ("dem60", "=~", "y4", 0.846),
+            ("dem65", "=~", "y5", 0.808),
+            ("dem65", "=~", "y6", 0.746),
+            ("dem65", "=~", "y7", 0.824),
+            ("dem65", "=~", "y8", 0.828),
+            ("dem60", "~", "ind60", 0.447),
+            ("dem65", "~", "ind60", 0.182),
+            ("dem65", "~", "dem60", 0.885),
+            ("y1", "~~", "y5", 0.296),
+            ("y2", "~~", "y4", 0.273),
+            ("y2", "~~", "y6", 0.356),
+            ("y3", "~~", "y7", 0.191),
+            ("y4", "~~", "y8", 0.109),
+            ("y6", "~~", "y8", 0.338),
+            ("x1", "~~", "x1", 0.154),
+            ("x2", "~~", "x2", 0.053),
+            ("x3", "~~", "x3", 0.239),
+            ("y1", "~~", "y1", 0.277),
+            ("y2", "~~", "y2", 0.486),
+            ("y3", "~~", "y3", 0.478),
+            ("y4", "~~", "y4", 0.285),
+            ("y5", "~~", "y5", 0.347),
+            ("y6", "~~", "y6", 0.443),
+            ("y7", "~~", "y7", 0.322),
+            ("y8", "~~", "y8", 0.315),
+            ("ind60", "~~", "ind60", 1.000),
+            ("dem60", "~~", "dem60", 0.800),
+            ("dem65", "~~", "dem65", 0.039),
+        ],
+    )
+    def test_std_all(self, political_democracy, lhs, op, rhs, reference):
+        _close(political_democracy.table().loc[(lhs, op, rhs), "std_all"], reference)
+
 
 class TestWheaton:
     def test_converged(self, wheaton):
@@ -351,3 +450,37 @@ class TestWheaton:
     )
     def test_factor_variances(self, wheaton, factor, reference):
         _close(float(wheaton.values[f"sigma_{factor}"]) ** 2, reference)
+
+    def test_fit_measures(self, wheaton):
+        measures = wheaton.fit_measures()
+        assert abs(float(measures.chi2[0, 0]) - 4.735) < 2e-3
+        assert measures.df == 4
+        assert measures.n_free == 17 + 6
+
+    @pytest.mark.parametrize(
+        ("lhs", "op", "rhs", "reference"),
+        [
+            ("ses", "=~", "education", 0.842),
+            ("ses", "=~", "sei", 0.642),
+            ("alien67", "=~", "anomia67", 0.774),
+            ("alien67", "=~", "powerless67", 0.852),
+            ("alien71", "=~", "anomia71", 0.805),
+            ("alien71", "=~", "powerless71", 0.832),
+            ("alien71", "~", "alien67", 0.567),
+            ("alien71", "~", "ses", -0.207),
+            ("alien67", "~", "ses", -0.563),
+            ("anomia67", "~~", "anomia71", 0.356),
+            ("powerless67", "~~", "powerless71", 0.121),
+            ("education", "~~", "education", 0.292),
+            ("sei", "~~", "sei", 0.588),
+            ("anomia67", "~~", "anomia67", 0.400),
+            ("powerless67", "~~", "powerless67", 0.274),
+            ("anomia71", "~~", "anomia71", 0.351),
+            ("powerless71", "~~", "powerless71", 0.308),
+            ("ses", "~~", "ses", 1.000),
+            ("alien67", "~~", "alien67", 0.683),
+            ("alien71", "~~", "alien71", 0.503),
+        ],
+    )
+    def test_std_all(self, wheaton, lhs, op, rhs, reference):
+        _close(wheaton.table().loc[(lhs, op, rhs), "std_all"], reference)
