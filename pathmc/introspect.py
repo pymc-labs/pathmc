@@ -421,6 +421,9 @@ def build_graph_description(
     """Snapshot graph topology and annotations without retaining model state."""
     families = families or {}
     lag_nodes = {v for _, v in graph_info.temporal_edges}
+    # A path diagram of a measurement model draws every observed variable as
+    # a box, so the factors (ellipses) stand out.
+    measured = bool(graph_info.latent_factors)
     nodes: list[GraphNode] = []
     for name in graph_info.topological_order:
         if name in lag_nodes:
@@ -428,7 +431,7 @@ def build_graph_description(
         if name in graph_info.latent:
             style = "dashed,bold" if families.get(name) == "latent_normal" else "dashed"
             nodes.append(GraphNode(name, "ellipse", style=style))
-        elif name in graph_info.endogenous:
+        elif name in graph_info.endogenous and not measured:
             nodes.append(GraphNode(name, "ellipse"))
         else:
             nodes.append(GraphNode(name, "box"))
@@ -469,6 +472,14 @@ def build_graph_description(
         edges.append(
             GraphEdge(rc.var1, rc.var2, label="~~", style="dashed", direction="both")
         )
+    order = {name: i for i, name in enumerate(graph_info.topological_order)}
+    for block in graph_info.factor_cov_blocks:
+        members = sorted(block, key=order.__getitem__)
+        for i, a in enumerate(members):
+            edges.extend(
+                GraphEdge(a, b, label="~~", style="dashed", direction="both")
+                for b in members[i + 1 :]
+            )
 
     return GraphDescription(tuple(nodes), tuple(edges))
 
@@ -504,6 +515,7 @@ def build_equations(
     spec: Spec,
     latent: set[str] | None = None,
     families: dict[str, str] | None = None,
+    graph_info: GraphInfo | None = None,
 ) -> EquationList:
     """Build human-readable equations from the parsed specification.
 
@@ -519,6 +531,11 @@ def build_equations(
         Per-variable distribution families, used to distinguish
         stochastic latent nodes (``"latent_normal"``) from
         deterministic latent nodes.
+    graph_info : GraphInfo | None
+        Graph of the expanded specification. For a measurement model it
+        adds the exogenous factors' distributions and the pairwise
+        residual covariances, and fixes the disturbance SD of a
+        unit-variance factor at 1.
 
     Returns
     -------
@@ -529,6 +546,11 @@ def build_equations(
         latent = set()
     if families is None:
         families = {}
+    unit: set[str] = set()
+    if graph_info is not None and graph_info.latent_factors:
+        from pathmc.measurement import unit_variance_factors
+
+        unit = unit_variance_factors(spec)
 
     lines: list[str] = []
     latex_lines: list[str] = []
@@ -556,18 +578,102 @@ def build_equations(
         else:
             lines.append(f"mu_{reg.lhs} = {' + '.join(terms)}")
             likelihood = _likelihood_text(reg.lhs, family)
+            if reg.lhs in unit:
+                likelihood = f"{reg.lhs} ~ Normal(mu_{reg.lhs}, 1)"
             if is_stochastic_latent:
                 likelihood += " [stochastic]"
             lines.append(likelihood)
-            latex_lines.extend(
-                _build_equation_latex(reg.lhs, latex_terms, family=family)
-            )
+            eq_latex = _build_equation_latex(reg.lhs, latex_terms, family=family)
+            if reg.lhs in unit:
+                eq_latex[-1] = eq_latex[-1].replace(
+                    rf"\sigma_{{{_latex_index(reg.lhs)}}}", "1"
+                )
+            latex_lines.extend(eq_latex)
+    if graph_info is not None and graph_info.latent_factors:
+        extra, extra_latex = _measurement_lines(graph_info, unit)
+        lines.extend(extra)
+        latex_lines.extend(extra_latex)
     for dp in spec.defined_params:
         lines.append(f"{dp.name} := {dp.expression}")
         latex_lines.append(
             rf"{_latexify_name(dp.name)} &\equiv {_latexify_expression(dp.expression)}"
         )
     return EquationList(lines, latex_lines)
+
+
+def _measurement_lines(
+    graph_info: GraphInfo, unit: set[str]
+) -> tuple[list[str], list[str]]:
+    """Exogenous-factor distributions and pairwise ``~~`` of a measurement model."""
+    lines: list[str] = []
+    latex: list[str] = []
+    in_block = set().union(*graph_info.factor_cov_blocks)
+    exogenous = [
+        f
+        for f in graph_info.topological_order
+        if f in graph_info.latent_factors and f in graph_info.exogenous
+    ]
+    for factor in exogenous:
+        if factor in in_block:
+            continue
+        sd = "1" if factor in unit else f"sigma_{factor}"
+        sd_latex = "1" if factor in unit else rf"\sigma_{{{_latex_index(factor)}}}"
+        lines.append(f"{factor} ~ Normal(0, {sd})")
+        latex.append(rf"{_latex_symbol(factor)} &\sim \text{{Normal}}(0,\, {sd_latex})")
+    for block in graph_info.factor_cov_blocks:
+        members = [f for f in exogenous if f in block]
+        name = f"chol_{'_'.join(sorted(block))}_corr"
+        sds = ", ".join("1" if f in unit else f"sigma_{f}" for f in members)
+        cov = name if set(members) <= unit else f"diag({sds}) {name} diag({sds})"
+        lines.append(f"({', '.join(members)}) ~ MvNormal(0, {cov})")
+        symbols = r",\, ".join(_latex_symbol(f) for f in members)
+        latex.append(
+            rf"({symbols}) &\sim \text{{MvNormal}}(0,\, D\, R\, D)"
+            rf"\quad R = {_latexify_name(name)}"
+        )
+    for k, (a, b) in enumerate(graph_info.residual_pairs):
+        lines.append(
+            f"Cov(e_{a}, e_{b}) = rescov_load_a[{k}] * rescov_load_b[{k}] "
+            "[shared cause; sigma_* is the unique part]"
+        )
+        latex.append(
+            rf"\operatorname{{Cov}}(\varepsilon_{{{_latex_index(a)}}},"
+            rf"\, \varepsilon_{{{_latex_index(b)}}}) &= a_{{{k}}} b_{{{k}}}"
+        )
+    return lines, latex
+
+
+def build_measurement_priors(
+    spec: Spec, graph_info: GraphInfo, prior_config: dict[str, object]
+) -> PriorTable:
+    """The priors of a measurement model, as its compilers create them.
+
+    Every configurable prior is in *prior_config* under the name
+    ``set_priors()`` accepts: free coefficients of rescaled equations and
+    the factors' anchor loadings are on the unit-factor scale (``_raw``).
+    The LKJ correlation of covarying exogenous factors is fixed and listed
+    last; its own SDs are unused.
+    """
+    from pathmc.residuals import residual_sd_description
+
+    order: list[str] = []
+    for reg in spec.regressions:
+        order += [f"beta_{reg.lhs}", f"beta_{reg.lhs}_raw", f"sigma_{reg.lhs}"]
+    order += [n for n in prior_config if n.startswith("lambda_marker_")]
+    names = [n for n in order if n in prior_config]
+    names += [n for n in prior_config if n not in names]
+    entries = {name: _prior_to_str(prior_config[name]) for name in names}
+    for block in graph_info.residual_blocks:
+        members = sorted(block)
+        entries[f"chol_{'_'.join(members)}"] = residual_sd_description(
+            members, prior_config
+        )
+    for block in graph_info.factor_cov_blocks:
+        name = f"chol_{'_'.join(sorted(block))}_raw"
+        entries[name] = (
+            "LKJCholeskyCov(eta=2, sd_dist=LogNormal(0, 0.1)) [correlation only]"
+        )
+    return PriorTable(entries)
 
 
 def _format_term(t: Term, reg: Regression) -> str:

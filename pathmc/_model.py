@@ -73,6 +73,7 @@ from pathmc.introspect import (
     PriorTable,
     build_dag_viz,
     build_equations,
+    build_measurement_priors,
     build_priors,
     describe_do_graph,
 )
@@ -927,10 +928,17 @@ class PathModel:
 
     def _build_equations(self) -> EquationList:
         """Build structural equations from the spec."""
-        return build_equations(self._spec, latent=self._latent, families=self._families)
+        return build_equations(
+            self._spec,
+            latent=self._latent,
+            families=self._families,
+            graph_info=self._graph_info,
+        )
 
     def _build_priors(self) -> PriorTable:
         """Build prior table from the spec and config."""
+        if self._graph_info.latent_factors:
+            return build_measurement_priors(self._spec, self._graph_info, self._priors)
         return build_priors(
             self._spec,
             families=self._families,
