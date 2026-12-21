@@ -93,6 +93,13 @@ from pathmc.panel import (
     normalize_initial_states,
     observed_means_by_time,
 )
+from pathmc._warnings import _user_stacklevel
+from pathmc.measurement import (
+    IDENTIFICATIONS,
+    endogenous_factors,
+    expand_measurements,
+    identification_warnings,
+)
 from pathmc.parse import Spec, parse_spec
 from pathmc.refute import PlaceboRefutationResult, refute_placebo as _refute_placebo
 from pathmc.sensitivity import SensitivityResult, compute_sensitivity
@@ -3350,6 +3357,43 @@ def _reject_within_block_directed_edges(spec: Spec, *, caller: str) -> None:
     )
 
 
+def _prepare_measurement_model(
+    spec: Spec,
+    families: dict[str, str] | None,
+    *,
+    data: IntoFrame | None,
+    panel: dict[str, str] | None,
+    pooling: str | dict | None,
+    scaling: Scaling | ScalingFactors | None,
+    identification: str,
+) -> tuple[Spec, dict[str, str]]:
+    """Validate a measurement model and expand ``=~`` into regressions.
+
+    Endogenous factors default to ``latent_normal``: their equation carries a
+    disturbance, as in lavaan. Identification heuristics are reported as
+    warnings because they are necessary conditions, not proofs.
+    """
+    for name, value in (("panel", panel), ("pooling", pooling), ("scaling", scaling)):
+        if value is not None:
+            raise NotImplementedError(
+                f"{name}= is not supported with measurement models (=~) yet. "
+                f"Remove {name}=, or fit the structural part without '=~'."
+            )
+    if data is not None:
+        raise NotImplementedError(
+            "Fitting measurement models (=~) is not available yet; this "
+            "version supports data-free exploration. Call "
+            "pathmc.model(spec) without data= to inspect the graph, "
+            "equations and identification."
+        )
+    for message in identification_warnings(spec, identification):
+        warnings.warn(message, UserWarning, stacklevel=_user_stacklevel())
+    merged = dict(families or {})
+    for factor in endogenous_factors(spec):
+        merged.setdefault(factor, "latent_normal")
+    return expand_measurements(spec, identification), merged
+
+
 def model(
     spec_string: str,
     data: IntoFrame | None = None,
@@ -3361,6 +3405,7 @@ def model(
     scaling: Scaling | ScalingFactors | None = None,
     *,
     initial: Mapping[str, Any] | None = None,
+    identification: str = "marker",
     _initial_internal: Mapping[str, np.ndarray] | None = None,
     **kwargs: Any,
 ) -> PathModel:
@@ -3448,6 +3493,13 @@ def model(
         ``init_{variable}`` prior. The normalized model-unit record is
         :attr:`PathModel.initial_baseline`.
 
+    identification : {"marker", "std_lv"}
+        How a measurement model (``=~``) fixes each factor's scale.
+        ``"marker"`` (default, lavaan's ``sem()``) fixes the first loading of
+        each factor at 1; write ``NA*y1`` to free it. ``"std_lv"`` frees
+        every loading and fixes factor variances at 1. Ignored for models
+        without ``=~``.
+
     _initial_internal
         Private. Refit passes already-normalized model-unit arrays when
         the working frame is already scaled. Do not combine with
@@ -3485,6 +3537,22 @@ def model(
     spec = parse_spec(spec_string)
     _reject_within_block_directed_edges(spec, caller="model")
     latent_set = set(latent) if latent is not None else set()
+    if identification not in IDENTIFICATIONS:
+        raise ValueError(
+            f"Unknown identification '{identification}'. Use 'marker' (fix "
+            "the first loading of each factor at 1) or 'std_lv' (fix factor "
+            "variances at 1)."
+        )
+    if spec.measurements:
+        spec, families = _prepare_measurement_model(
+            spec,
+            families,
+            data=data,
+            panel=panel,
+            pooling=pooling,
+            scaling=scaling,
+            identification=identification,
+        )
 
     nw_data = nw.from_native(data, eager_only=True) if data is not None else None
     categorical_vars: set[str] = set()
@@ -3492,7 +3560,8 @@ def model(
         from pathmc.categorical import fit_categorical_terms
 
         categorical_vars = fit_categorical_terms(spec, nw_data)
-    graph_info = build_graph(spec, latent=latent_set)
+    graph_info = build_graph(spec, latent=latent_set, identification=identification)
+    latent_set |= graph_info.latent_factors
 
     has_lag_terms = any(
         term.lag_of is not None for reg in spec.regressions for term in reg.terms
@@ -3608,6 +3677,7 @@ def model(
         "latent": latent,
         "scaling": scaling,
         "initial": initial,
+        "identification": identification,
         # Recorded for completeness only. _refit_permuted intentionally
         # rebuilds with the current merged self._priors (not this original
         # arg) so priors changed via set_priors() are honored on refit.

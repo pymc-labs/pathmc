@@ -14,8 +14,9 @@
 """DSL parser for pathmc spec strings.
 
 Parses a lavaan-inspired formula DSL into typed AST nodes.
-Supports regression (~), residual covariance (~~), defined parameters (:=),
-labeled coefficients (label*variable), and intercept suppression (0 +).
+Supports regression (~), measurement (=~), residual covariance (~~),
+defined parameters (:=), labeled coefficients (label*variable), and
+intercept suppression (0 +).
 """
 
 from __future__ import annotations
@@ -162,6 +163,21 @@ class ResidualCov:
 
 
 @dataclass
+class Measurement:
+    """A measurement statement: ``factor =~ indicator1 + indicator2 ...``.
+
+    Each indicator is a plain :class:`Term`. A label names its loading and a
+    numeric prefix fixes it. ``free`` holds the indicators written ``NA*y``,
+    which lavaan uses to free the loading that would otherwise become the
+    factor's fixed marker.
+    """
+
+    factor: str
+    indicators: list[Term]
+    free: frozenset[str] = frozenset()
+
+
+@dataclass
 class DefinedParam:
     """A user-defined derived parameter: name := expression."""
 
@@ -176,6 +192,7 @@ class Spec:
     regressions: list[Regression] = field(default_factory=list)
     residual_covs: list[ResidualCov] = field(default_factory=list)
     defined_params: list[DefinedParam] = field(default_factory=list)
+    measurements: list[Measurement] = field(default_factory=list)
 
 
 def _join_continuation_lines(spec_string: str) -> str:
@@ -326,7 +343,7 @@ def _matching_paren(masked: str, open_at: int) -> int | None:
     return None
 
 
-_NEXT_EQUATION = re.compile(r"^[A-Za-z_]\w*\s*(?:~~|:=|~)")
+_NEXT_EQUATION = re.compile(r"^[A-Za-z_]\w*\s*(?:~~|:=|=~|~)")
 
 
 def _pipe_before_next_equation(masked: str, start: int) -> bool:
@@ -550,7 +567,7 @@ def parse_spec(spec_string: str) -> Spec:
     ----------
     spec_string : str
         Multi-line or semicolon-separated specification using lavaan-style
-        syntax (``~``, ``~~``, ``:=``).
+        syntax (``~``, ``=~``, ``~~``, ``:=``).
 
     Returns
     -------
@@ -562,9 +579,10 @@ def parse_spec(spec_string: str) -> Spec:
     ParseError
         On malformed syntax (missing RHS, invalid operators, etc.).
     DuplicateEquationError
-        If two regressions share the same LHS variable, a coefficient
-        label is reused across equations, or a defined parameter (``:=``)
-        uses a coefficient label's name.
+        If two regressions share the same LHS variable, a factor is
+        defined by more than one ``=~`` statement, a coefficient label is
+        reused across equations, or a defined parameter (``:=``) uses a
+        coefficient label's name.
     """
     spec_string = _join_continuation_lines(_prepare_pipe_lines(spec_string))
     raw_statements = re.split(r"[;\n]", spec_string)
@@ -578,7 +596,9 @@ def parse_spec(spec_string: str) -> Spec:
     regressions: list[Regression] = []
     residual_covs: list[ResidualCov] = []
     defined_params: list[DefinedParam] = []
+    measurements: list[Measurement] = []
     seen_lhs: set[str] = set()
+    seen_factors: dict[str, str] = {}
     seen_labels: dict[str, str] = {}
 
     for stmt in statements:
@@ -593,8 +613,19 @@ def parse_spec(spec_string: str) -> Spec:
             )
         if ":=" in stmt:
             defined_params.append(_parse_defined_param(stmt))
+        elif "=~" in visible:
+            measurement = _parse_measurement(stmt)
+            if measurement.factor in seen_factors:
+                raise DuplicateEquationError(
+                    f"Factor '{measurement.factor}' is defined more than once "
+                    f"('{seen_factors[measurement.factor]}' and '{stmt}'). "
+                    "List all of its indicators in one '=~' statement."
+                )
+            seen_factors[measurement.factor] = stmt
+            _register_labels(measurement.indicators, stmt, seen_labels)
+            measurements.append(measurement)
         elif "~~" in stmt:
-            residual_covs.append(_parse_residual_cov(stmt))
+            residual_covs.extend(_parse_residual_cov(stmt))
         elif "~" in stmt:
             reg = _parse_regression(stmt)
             _reject_unidentified_splines(reg)
@@ -604,41 +635,47 @@ def parse_spec(spec_string: str) -> Spec:
                     f"Duplicate equation for '{reg.lhs}'. "
                     "Each variable can appear as LHS in at most one regression."
                 )
-            labels_in_stmt: list[str] = []
-            for term in reg.terms:
-                if term.label is None:
-                    continue
-                if term.label in labels_in_stmt:
-                    raise DuplicateEquationError(
-                        f"Label '{term.label}' used more than once in '{stmt}'. "
-                        "Each label must be unique. Use different labels "
-                        "(e.g., 'a1', 'a2') for distinct coefficients."
-                    )
-                labels_in_stmt.append(term.label)
-                if term.label in seen_labels:
-                    raise DuplicateEquationError(
-                        f"Label '{term.label}' used in both "
-                        f"'{seen_labels[term.label]}' and '{stmt}'. "
-                        "Each label must be unique. Use different labels "
-                        "(e.g., 'a1', 'a2') for distinct coefficients."
-                    )
-                seen_labels[term.label] = stmt
+            _register_labels(reg.terms, stmt, seen_labels)
             seen_lhs.add(reg.lhs)
             regressions.append(reg)
         else:
             raise ParseError(
                 f"Unrecognized statement: '{stmt}'. "
-                "Expected a regression (~), residual covariance (~~), "
-                "or defined parameter (:=)."
+                "Expected a regression (~), measurement (=~), residual "
+                "covariance (~~), or defined parameter (:=)."
             )
 
     spec = Spec(
         regressions=regressions,
         residual_covs=residual_covs,
         defined_params=defined_params,
+        measurements=measurements,
     )
     _reject_defined_param_label_collisions(spec, seen_labels)
     return spec
+
+
+def _register_labels(terms: list[Term], stmt: str, seen_labels: dict[str, str]) -> None:
+    """Record coefficient labels, rejecting a label used twice."""
+    labels_in_stmt: list[str] = []
+    for term in terms:
+        if term.label is None:
+            continue
+        if term.label in labels_in_stmt:
+            raise DuplicateEquationError(
+                f"Label '{term.label}' used more than once in '{stmt}'. "
+                "Each label must be unique. Use different labels "
+                "(e.g., 'a1', 'a2') for distinct coefficients."
+            )
+        labels_in_stmt.append(term.label)
+        if term.label in seen_labels:
+            raise DuplicateEquationError(
+                f"Label '{term.label}' used in both "
+                f"'{seen_labels[term.label]}' and '{stmt}'. "
+                "Each label must be unique. Use different labels "
+                "(e.g., 'a1', 'a2') for distinct coefficients."
+            )
+        seen_labels[term.label] = stmt
 
 
 def _format_transform_call(tc: TransformCall) -> str:
@@ -1897,22 +1934,116 @@ def _extract_leaf_variable(tc: TransformCall) -> str:
     return _extract_leaf_variable(tc.input_expr)
 
 
-def _parse_residual_cov(stmt: str) -> ResidualCov:
-    """Parse ``var1 ~~ var2`` into a ResidualCov."""
+def _parse_residual_cov(stmt: str) -> list[ResidualCov]:
+    """Parse ``var1 ~~ var2 [+ var3 ...]`` into one ResidualCov per pair."""
     parts = stmt.split("~~")
     if len(parts) != 2:
         raise ParseError(f"Malformed residual covariance: '{stmt}'.")
 
     var1 = parts[0].strip()
-    var2 = parts[1].strip()
+    rhs = parts[1].strip()
 
-    if not var1 or not var2:
+    if not var1 or not rhs:
         raise ParseError(
             f"Missing variable in residual covariance: '{stmt}'. "
             "Both sides of '~~' must name a variable."
         )
+    if "*" in stmt:
+        raise ParseError(
+            f"Modifiers in residual covariances ('{stmt}') are not supported "
+            "yet: every listed covariance is a free parameter. Remove the "
+            "'*' prefix, or drop the statement."
+        )
 
-    return ResidualCov(var1=var1, var2=var2)
+    covs: list[ResidualCov] = []
+    for var2 in _split_rhs_terms(rhs):
+        if not var2:
+            raise ParseError(f"Empty variable in residual covariance: '{stmt}'.")
+        covs.append(ResidualCov(var1=var1, var2=var2))
+    return covs
+
+
+def _parse_measurement(stmt: str) -> Measurement:
+    """Parse ``factor =~ y1 + label*y2 + NA*y3`` into a Measurement."""
+    factor_str, _, rhs = stmt.partition("=~")
+    factor = factor_str.strip()
+    rhs = rhs.strip()
+
+    if not factor:
+        raise ParseError(
+            f"Missing factor name before '=~' in '{stmt}'. "
+            "Write 'factor =~ indicator1 + indicator2'."
+        )
+    if not re.match(r"^[A-Za-z_]\w*$", factor):
+        raise ParseError(
+            f"Invalid factor name '{factor}' in '{stmt}'. Use a name that "
+            "starts with a letter or underscore."
+        )
+    if not rhs:
+        raise ParseError(
+            f"Missing right-hand side in '{stmt}'. List the indicators after "
+            f"'=~', e.g. '{factor} =~ y1 + y2 + y3'."
+        )
+
+    indicators: list[Term] = []
+    free: set[str] = set()
+    for raw in _split_rhs_terms(rhs):
+        if not raw:
+            raise ParseError(f"Empty indicator in measurement: '{stmt}'.")
+        if raw in ("0", "1"):
+            raise ParseError(
+                f"'{raw}' in '{stmt}' reads as an intercept term. Indicator "
+                "intercepts are estimated automatically, so remove it."
+            )
+        is_free = False
+        star = _find_top_level_star(raw)
+        if star is not None and raw[:star].strip() == "NA":
+            raw = raw[star + 1 :].strip()
+            is_free = True
+        term = _parse_measurement_term(raw, stmt)
+        if term.variable == factor:
+            raise ParseError(
+                f"Factor '{factor}' cannot measure itself in '{stmt}'. "
+                "Remove it from its own indicator list."
+            )
+        if any(existing.variable == term.variable for existing in indicators):
+            raise ParseError(
+                f"Indicator '{term.variable}' appears more than once in "
+                f"'{stmt}'. List each indicator once."
+            )
+        if is_free:
+            free.add(term.variable)
+        indicators.append(term)
+
+    return Measurement(factor=factor, indicators=indicators, free=frozenset(free))
+
+
+def _parse_measurement_term(raw: str, stmt: str) -> Term:
+    """Parse one indicator, accepting only a plain, optionally prefixed name."""
+    message = (
+        f"Indicator '{raw}' in '{stmt}' is not a plain indicator. A "
+        "measurement lists observed variables or factors, each optionally "
+        "prefixed by a label ('l2*y2'), a fixed loading ('0.5*y2') or 'NA*'. "
+        "Transforms, lags, interactions, categoricals and basis terms belong "
+        "in a regression (~)."
+    )
+    if _has_pipe(raw):
+        raise ParseError(message)
+    try:
+        term = _parse_term(raw)
+    except ParseError as exc:
+        raise ParseError(message) from exc
+    plain = (
+        term.transform is None
+        and term.lag_of is None
+        and term.interaction_of is None
+        and term.basis is None
+        and term.categorical is None
+        and re.match(r"^[A-Za-z_]\w*$", term.variable) is not None
+    )
+    if not plain:
+        raise ParseError(message)
+    return term
 
 
 def _parse_defined_param(stmt: str) -> DefinedParam:

@@ -24,7 +24,8 @@ from dataclasses import dataclass, field
 import networkx as nx
 
 from pathmc.exceptions import CycleError
-from pathmc.parse import Spec, TransformCall
+from pathmc.measurement import MeasurementInfo, expand_measurements, measurement_info
+from pathmc.parse import ResidualCov, Spec, TransformCall
 
 __all__: list[str] = []
 
@@ -53,9 +54,23 @@ class GraphInfo:
     endogenous : set[str]
         Nodes with at least one parent (determined by other variables).
     residual_blocks : list[set[str]]
-        Connected components of ``~~`` residual covariance edges.
+        Connected components of ``~~`` edges among observed path variables.
+        Each block gets one full LKJ covariance.
     latent : set[str]
-        Endogenous variables declared as latent (no observed data column).
+        Variables with no observed data column: declared latent mediators
+        and every measurement-model factor.
+    latent_factors : set[str]
+        Factors defined by ``=~``. Unlike other latents they may be
+        exogenous.
+    residual_pairs : list[tuple[str, str]]
+        Pairwise ``~~`` covariances between indicators, or between the
+        disturbances of endogenous factors. Only the named pairs covary
+        (lavaan semantics), so they never merge into blocks.
+    factor_cov_blocks : list[set[str]]
+        Exogenous factors that covary freely, as lavaan's ``sem()`` does by
+        default. Empty when there are fewer than two exogenous factors.
+    measurement : MeasurementInfo | None
+        Factor structure, or ``None`` for a model without ``=~``.
     """
 
     topological_order: list[str]
@@ -63,7 +78,15 @@ class GraphInfo:
     endogenous: set[str]
     residual_blocks: list[set[str]] = field(default_factory=list)
     latent: set[str] = field(default_factory=set)
+    latent_factors: set[str] = field(default_factory=set)
+    residual_pairs: list[tuple[str, str]] = field(default_factory=list)
+    factor_cov_blocks: list[set[str]] = field(default_factory=list)
+    measurement: MeasurementInfo | None = None
     _dag: nx.DiGraph = field(repr=False, default_factory=nx.DiGraph)
+
+    def is_measurement_edge(self, source: str, target: str) -> bool:
+        """Return True if *source* is a factor measured by *target*."""
+        return bool(self._dag.get_edge_data(source, target, {}).get("measurement"))
 
     def has_edge(self, source: str, target: str) -> bool:
         """Return True if a directed edge exists from *source* to *target*."""
@@ -91,8 +114,15 @@ class GraphInfo:
         return g
 
 
-def build_graph(spec: Spec, latent: set[str] | None = None) -> GraphInfo:
+def build_graph(
+    spec: Spec,
+    latent: set[str] | None = None,
+    identification: str = "marker",
+) -> GraphInfo:
     """Build a DAG from a parsed specification.
+
+    Measurement statements (``=~``) are expanded first, so each factor is a
+    latent node with an edge to every indicator.
 
     Parameters
     ----------
@@ -100,7 +130,10 @@ def build_graph(spec: Spec, latent: set[str] | None = None) -> GraphInfo:
         Parsed model specification (from ``parse_spec``).
     latent : set[str] | None
         Variables to treat as latent (unobserved deterministic mediators).
-        Must be endogenous (appear as LHS of a regression).
+        Must be endogenous (appear as LHS of a regression). Factors are
+        added automatically and may be exogenous.
+    identification : {"marker", "std_lv"}
+        Factor scaling used when expanding ``=~`` statements.
 
     Returns
     -------
@@ -112,10 +145,14 @@ def build_graph(spec: Spec, latent: set[str] | None = None) -> GraphInfo:
     CycleError
         If the directed edges form a cycle.
     ValueError
-        If a latent variable is not endogenous.
+        If a latent variable is not endogenous, or a ``~~`` statement mixes
+        a measurement-model variable with an observed path variable.
     """
     if latent is None:
         latent = set()
+    info = measurement_info(spec, identification) if spec.measurements else None
+    factors = set(info.latent_factors) if info is not None else set()
+    spec = expand_measurements(spec, identification)
 
     dag = nx.DiGraph()
 
@@ -134,6 +171,11 @@ def build_graph(spec: Spec, latent: set[str] | None = None) -> GraphInfo:
         for term in reg.terms:
             if term.lag_of is not None:
                 dag.add_edge(term.lag_of, term.variable, temporal=True)
+
+    if info is not None:
+        for factor, indicators in info.indicators.items():
+            for indicator in indicators:
+                dag.edges[factor, indicator]["measurement"] = True
 
     contemp_dag = nx.DiGraph()
     contemp_dag.add_nodes_from(dag.nodes)
@@ -155,7 +197,7 @@ def build_graph(spec: Spec, latent: set[str] | None = None) -> GraphInfo:
     endogenous = {reg.lhs for reg in spec.regressions}
     exogenous = set(dag.nodes) - endogenous
 
-    for var in latent:
+    for var in latent - factors:
         if var not in endogenous:
             raise ValueError(
                 f"Latent variable '{var}' is not endogenous "
@@ -163,10 +205,17 @@ def build_graph(spec: Spec, latent: set[str] | None = None) -> GraphInfo:
                 f"side of a regression can be declared latent."
             )
 
-    residual_blocks = _build_residual_blocks(spec)
+    sem_vars = factors | (info.observed_indicators if info is not None else set())
+    path_covs, residual_pairs = _split_residual_covs(
+        spec.residual_covs, sem_vars, factors, endogenous
+    )
+    residual_blocks = _build_residual_blocks(path_covs)
+    exogenous_factors = factors - endogenous
+    factor_cov_blocks = [set(exogenous_factors)] if len(exogenous_factors) >= 2 else []
 
     block_vars = set().union(*residual_blocks) if residual_blocks else set()
-    unknown_vars = block_vars - set(dag.nodes)
+    pair_vars = {v for pair in residual_pairs for v in pair}
+    unknown_vars = (block_vars | pair_vars) - set(dag.nodes)
     if unknown_vars:
         sorted_vars = ", ".join(f"'{v}'" for v in sorted(unknown_vars))
         raise ValueError(
@@ -191,18 +240,71 @@ def build_graph(spec: Spec, latent: set[str] | None = None) -> GraphInfo:
         exogenous=exogenous,
         endogenous=endogenous,
         residual_blocks=residual_blocks,
-        latent=latent,
+        latent=latent | factors,
+        latent_factors=factors,
+        residual_pairs=residual_pairs,
+        factor_cov_blocks=factor_cov_blocks,
+        measurement=info,
         _dag=dag,
     )
 
 
-def _build_residual_blocks(spec: Spec) -> list[set[str]]:
+def _split_residual_covs(
+    residual_covs: list[ResidualCov],
+    sem_vars: set[str],
+    factors: set[str],
+    endogenous: set[str],
+) -> tuple[list[ResidualCov], list[tuple[str, str]]]:
+    """Separate observed-path ``~~`` blocks from measurement-model pairs.
+
+    Exogenous factors already covary as one implicit block, so a ``~~``
+    between two of them adds nothing and is dropped.
+    """
+    path_covs: list[ResidualCov] = []
+    pairs: list[tuple[str, str]] = []
+    for rc in residual_covs:
+        in_sem = {rc.var1 in sem_vars, rc.var2 in sem_vars}
+        if in_sem == {False}:
+            path_covs.append(rc)
+            continue
+        if in_sem == {True, False}:
+            raise ValueError(
+                f"'{rc.var1} ~~ {rc.var2}' joins a measurement-model variable "
+                "with an observed path variable. Residual covariances pair "
+                "two indicators, two endogenous factors, or two observed "
+                "path variables. Drop the statement, or measure the path "
+                "variable with its own factor."
+            )
+        kinds = {"factor" if v in factors else "indicator" for v in (rc.var1, rc.var2)}
+        if kinds == {"factor", "indicator"}:
+            raise ValueError(
+                f"'{rc.var1} ~~ {rc.var2}' pairs a factor with an indicator, "
+                "which has no residual covariance. Drop the statement."
+            )
+        if kinds == {"factor"}:
+            exogenous = {v for v in (rc.var1, rc.var2) if v not in endogenous}
+            if len(exogenous) == 2:
+                continue
+            if exogenous:
+                raise ValueError(
+                    f"'{rc.var1} ~~ {rc.var2}' pairs an exogenous factor with "
+                    "the disturbance of an endogenous factor. Add a "
+                    "structural path between them instead, or drop the "
+                    "statement."
+                )
+        pair = tuple(sorted((rc.var1, rc.var2)))
+        if pair not in pairs:
+            pairs.append(pair)  # type: ignore[arg-type]
+    return path_covs, pairs
+
+
+def _build_residual_blocks(residual_covs: list[ResidualCov]) -> list[set[str]]:
     """Find connected components from ``~~`` declarations."""
-    if not spec.residual_covs:
+    if not residual_covs:
         return []
 
     ug = nx.Graph()
-    for rc in spec.residual_covs:
+    for rc in residual_covs:
         ug.add_edge(rc.var1, rc.var2)
 
     return [comp for comp in nx.connected_components(ug)]
