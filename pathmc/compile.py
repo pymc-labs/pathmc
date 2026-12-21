@@ -968,7 +968,7 @@ def compile_to_pymc(
         latent_blocks: set[int] = set()
         shared_cause: SharedCauseResidual | None = None
         if graph_info.residual_pairs:
-            shared_cause = _emit_shared_cause(graph_info.residual_pairs, priors)
+            shared_cause = emit_shared_cause(graph_info.residual_pairs, priors)
             for pair_block in graph_info.pair_blocks:
                 if pair_block & latent:
                     latent_blocks.add(len(blocks))
@@ -2043,7 +2043,7 @@ def _compile_block_member(
     return joint, created_name
 
 
-def _emit_shared_cause(
+def emit_shared_cause(
     pairs: list[tuple[str, str]], priors: dict[str, Any] | None
 ) -> SharedCauseResidual:
     """Create the shared-cause loadings for every measurement-model pair.
@@ -2067,26 +2067,27 @@ def _emit_shared_cause(
     return SharedCauseResidual(pairs, loads[0], loads[1])
 
 
-def _emit_exogenous_factors(
+def exogenous_factor_covariance(
     graph_info: GraphInfo,
     unit_factors: set[str],
     priors: dict[str, Any] | None,
-    n_rows: int,
-) -> tuple[dict[str, Any], set[str]]:
-    """Emit exogenous factors as zero-mean free RVs, one value per row.
+) -> tuple[dict[str, Any], list[tuple[list[str], Any]]]:
+    """Create the covariance parameters of the exogenous factors.
 
-    Covarying factors share one ``{block}_joint`` MvNormal whose covariance
-    has an LKJ factor ``chol_{block}``, as observed residual blocks do. A
-    factor's SD follows its ``sigma_{factor}`` prior, or is 1 when its
-    loadings are all free. Each factor is named, as an RV or a
-    Deterministic slice, so ``do()`` can replace it and indicators read it.
+    A factor outside the covarying block gets its SD, ``sigma_{factor}`` or
+    1 when its loadings are all free. Covarying factors get one lower
+    Cholesky factor per block: ``chol_{block}`` from an LKJ prior, as
+    observed residual blocks do. Shared by the conditional and the marginal
+    compilers so both create the same named parameters.
 
-    Returns the factor tensors and the names of the free RVs that carry
-    per-row draws (resampled by predictive queries, not parameters).
+    Returns
+    -------
+    tuple
+        SD tensors keyed by lone factor, and ``(sorted members, cholesky)``
+        for each block.
     """
     import pytensor.tensor as pt
 
-    exogenous = sorted(graph_info.latent_factors & graph_info.exogenous)
     grouped = set().union(*graph_info.factor_cov_blocks)
 
     def _scale(factor: str) -> Any:
@@ -2094,16 +2095,14 @@ def _emit_exogenous_factors(
             return pt.constant(1.0)
         return pt.as_tensor_variable(_create_prior_var(priors, f"sigma_{factor}"))
 
-    tensors: dict[str, Any] = {}
-    draws: set[str] = set()
-    for factor in exogenous:
-        if factor in grouped:
-            continue
-        tensors[factor] = pm.Normal(factor, mu=0.0, sigma=_scale(factor), shape=n_rows)
-        draws.add(factor)
+    scales = {
+        factor: _scale(factor)
+        for factor in sorted(graph_info.latent_factors & graph_info.exogenous)
+        if factor not in grouped
+    }
+    blocks: list[tuple[list[str], Any]] = []
     for block in graph_info.factor_cov_blocks:
         members = sorted(block)
-        name = "_".join(members)
         if not block & unit_factors:
             chol = LKJResidual().cholesky(members, priors)
         else:
@@ -2113,14 +2112,43 @@ def _emit_exogenous_factors(
             # would be direct, but pm.compute_log_likelihood fails on it in
             # PyMC 6.3 (it casts by the value variable's name).
             _, corr, _ = pm.LKJCholeskyCov(
-                f"chol_{name}",
+                f"chol_{'_'.join(members)}",
                 n=len(members),
                 eta=2.0,
                 sd_dist=pm.HalfNormal.dist(1.0),
                 compute_corr=True,
             )
-            scales = pt.stack([_scale(f) for f in members])
-            chol = scales[:, None] * pt.linalg.cholesky(corr)
+            sds = pt.stack([_scale(f) for f in members])
+            chol = sds[:, None] * pt.linalg.cholesky(corr)
+        blocks.append((members, chol))
+    return scales, blocks
+
+
+def _emit_exogenous_factors(
+    graph_info: GraphInfo,
+    unit_factors: set[str],
+    priors: dict[str, Any] | None,
+    n_rows: int,
+) -> tuple[dict[str, Any], set[str]]:
+    """Emit exogenous factors as zero-mean free RVs, one value per row.
+
+    Covarying factors share one ``{block}_joint`` MvNormal. Each factor is
+    named, as an RV or a Deterministic slice, so ``do()`` can replace it and
+    indicators read it.
+
+    Returns the factor tensors and the names of the free RVs that carry
+    per-row draws (resampled by predictive queries, not parameters).
+    """
+    import pytensor.tensor as pt
+
+    scales, blocks = exogenous_factor_covariance(graph_info, unit_factors, priors)
+    tensors: dict[str, Any] = {}
+    draws: set[str] = set()
+    for factor, sd in scales.items():
+        tensors[factor] = pm.Normal(factor, mu=0.0, sigma=sd, shape=n_rows)
+        draws.add(factor)
+    for members, chol in blocks:
+        name = "_".join(members)
         joint = pm.MvNormal(
             f"{name}_joint",
             mu=pt.zeros(len(members)),
@@ -2131,6 +2159,20 @@ def _emit_exogenous_factors(
         for i, factor in enumerate(members):
             tensors[factor] = pm.Deterministic(factor, joint[:, i])
     return tensors, draws
+
+
+def sign_anchor_loadings(
+    anchors: dict[str, set[str]], priors: dict[str, Any] | None
+) -> dict[str, Any]:
+    """Create one positive ``lambda_marker_{factor}`` per unit-variance factor."""
+    loadings = {}
+    for factor in sorted(set().union(*anchors.values())):
+        name = f"lambda_marker_{factor}"
+        if priors and name in priors:
+            loadings[factor] = priors[name].create_variable(name)
+        else:
+            loadings[factor] = pm.HalfNormal(name, sigma=1.0)
+    return loadings
 
 
 def _bind_sign_anchors(
@@ -2144,20 +2186,16 @@ def _bind_sign_anchors(
     whose coefficient is the positive RV, mirroring how ``by_var`` pooled
     terms leave ``beta``.
     """
+    if not anchors:
+        return
+    loadings = sign_anchor_loadings(anchors, priors)
     for lhs, factors in anchors.items():
-        loadings = {}
-        for factor in sorted(factors):
-            name = f"lambda_marker_{factor}"
-            if priors and name in priors:
-                loadings[factor] = priors[name].create_variable(name)
-            else:
-                loadings[factor] = pm.HalfNormal(name, sigma=1.0)
         mu_spec = mu_specs[lhs]
         mu_specs[lhs] = replace(
             mu_spec,
             slots=[
                 replace(slot, coeff_type="fixed", coeff_value=loadings[slot.name])
-                if slot.kind == "plain" and slot.name in loadings
+                if slot.kind == "plain" and slot.name in factors
                 else slot
                 for slot in mu_spec.slots
             ],

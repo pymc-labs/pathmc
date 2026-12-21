@@ -65,8 +65,8 @@ def _sem_frame(n: int = 150, seed: int = 0) -> pd.DataFrame:
     cols = {"x": x}
     for factor, inds in INDICATORS.items():
         for k, y in enumerate(inds):
-            cols[y] = 2.0 + (1.0, 0.8, 1.2)[k] * eta[factor] + rng.normal(
-                scale=0.5, size=n
+            cols[y] = (
+                2.0 + (1.0, 0.8, 1.2)[k] * eta[factor] + rng.normal(scale=0.5, size=n)
             )
     return pd.DataFrame(cols)
 
@@ -116,7 +116,9 @@ def _pair_theta(sigmas, load_a, load_b, members, pairs):
 @pytest.mark.parametrize("seed", [1, 2])
 def test_conditional_logp_matches_scipy(identification, seed):
     df = _sem_frame()
-    m = pathmc.model(SEM, data=df, identification=identification)
+    m = pathmc.model(
+        SEM, data=df, identification=identification, formulation="conditional"
+    )
     pmodel = m._pymc_model
     point = _random_point(pmodel, seed)
     names = [rv.name for rv in pmodel.free_RVs if rv.name != "F1_F2_joint"] + [
@@ -135,9 +137,9 @@ def test_conditional_logp_matches_scipy(identification, seed):
     mu = {}
     for factor, inds in INDICATORS.items():
         for y in inds:
-            mu[y] = _intercept(v, coords, y) + _loading(v, coords, y, factor) * eta[
-                factor
-            ]
+            mu[y] = (
+                _intercept(v, coords, y) + _loading(v, coords, y, factor) * eta[factor]
+            )
             if y not in paired:
                 expected_obs += stats.norm.logpdf(df[y], mu[y], v[f"sigma_{y}"]).sum()
     members = ["y1", "y2", "y4"]
@@ -157,9 +159,12 @@ def test_conditional_logp_matches_scipy(identification, seed):
     corr = v["chol_F1_F2_corr"]
     sd = np.ones(2) if unit else v["chol_F1_F2_stds"]
     phi = corr * np.outer(sd, sd)
-    expected_eta = stats.multivariate_normal(np.zeros(2), phi).logpdf(
-        np.column_stack([v["F1"], v["F2"]])
-    ).sum()
+    expected_eta = (
+        stats
+        .multivariate_normal(np.zeros(2), phi)
+        .logpdf(np.column_stack([v["F1"], v["F2"]]))
+        .sum()
+    )
     b = dict(zip(coords["F3_predictors"], v["beta_F3"], strict=True))
     assert "Intercept" not in b
     mu_f3 = b["F1"] * v["F1"] + b["F2"] * v["F2"] + b["x"] * df["x"].to_numpy()
@@ -171,7 +176,9 @@ def test_conditional_logp_matches_scipy(identification, seed):
 
 
 def test_std_lv_fixes_factor_scale_and_anchors_sign():
-    m = pathmc.model(SEM, data=_sem_frame(), identification="std_lv")
+    m = pathmc.model(
+        SEM, data=_sem_frame(), identification="std_lv", formulation="conditional"
+    )
     free = {rv.name for rv in m._pymc_model.free_RVs}
     assert not {f"sigma_{f}" for f in FACTORS} & free
     assert {f"lambda_marker_{f}" for f in FACTORS} <= free
@@ -183,7 +190,7 @@ def test_std_lv_fixes_factor_scale_and_anchors_sign():
 
 
 def test_marker_loadings_are_fixed():
-    m = pathmc.model(SEM, data=_sem_frame())
+    m = pathmc.model(SEM, data=_sem_frame(), formulation="conditional")
     for factor, inds in INDICATORS.items():
         assert factor not in m._pymc_model.coords[f"{inds[0]}_predictors"]
         assert f"lambda_marker_{factor}" not in m._pymc_model.named_vars
@@ -192,7 +199,7 @@ def test_marker_loadings_are_fixed():
 def test_disturbance_pair_is_a_free_joint():
     rng = np.random.default_rng(3)
     df = pd.DataFrame(rng.normal(size=(80, 9)), columns=[f"y{i}" for i in range(1, 10)])
-    m = pathmc.model(DISTURBANCES, data=df)
+    m = pathmc.model(DISTURBANCES, data=df, formulation="conditional")
     pmodel = m._pymc_model
     assert "E1_E2_joint" in {rv.name for rv in pmodel.free_RVs}
     point = _random_point(pmodel, 5)
@@ -209,9 +216,9 @@ def test_disturbance_pair_is_a_free_joint():
         ["E1", "E2"],
         [("E1", "E2")],
     )
-    expected = stats.multivariate_normal(np.zeros(2), psi).logpdf(
-        v["E1_E2_joint"]
-    ).sum()
+    expected = (
+        stats.multivariate_normal(np.zeros(2), psi).logpdf(v["E1_E2_joint"]).sum()
+    )
     logp = pmodel.compile_logp(vars=[pmodel["E1_E2_joint"]], jacobian=False)(point)
     np.testing.assert_allclose(logp, expected, rtol=1e-8)
     corr = _values(pmodel, point, ["rescov_corr"])["rescov_corr"]
@@ -238,9 +245,9 @@ class TestSimulate:
         "beta_y9": [0.0, 1.3],
         "beta_F3": [0.5, -0.3, 0.4],
         # Packed lower Cholesky factor of SDs (1.2, 0.8) with correlation 0.4.
-        "chol_F1_F2": np.linalg.cholesky(
-            np.array([[1.44, 0.384], [0.384, 0.64]])
-        )[np.tril_indices(2)],
+        "chol_F1_F2": np.linalg.cholesky(np.array([[1.44, 0.384], [0.384, 0.64]]))[
+            np.tril_indices(2)
+        ],
         "sigma_F3": 0.6,
         "rescov_load_a": np.array([0.4, 0.3]),
         "rescov_load_b": np.array([0.5, -0.4]),
@@ -249,9 +256,11 @@ class TestSimulate:
 
     def _lisrel(self, p, var_x):
         lam = np.zeros((9, 3))
-        for f, (factor, loads) in enumerate(
-            [("F1", (1.0, 0.8, 1.2)), ("F2", (1.0, 0.7, 1.1)), ("F3", (1.0, 0.9, 1.3))]
-        ):
+        for f, (factor, loads) in enumerate([
+            ("F1", (1.0, 0.8, 1.2)),
+            ("F2", (1.0, 0.7, 1.1)),
+            ("F3", (1.0, 0.9, 1.3)),
+        ]):
             lam[3 * f : 3 * f + 3, f] = loads
         # eta = (F1, F2, F3, x); x enters as an exogenous variable.
         b = np.zeros((4, 4))
@@ -304,9 +313,9 @@ class TestSimulate:
 HI, LO = 3.0, -1.0
 
 
-@pytest.fixture(scope="module")
-def fitted(mock_pymc_sample_module):
-    m = pathmc.model(SEM, data=_sem_frame())
+@pytest.fixture(scope="module", params=["conditional", "marginal"])
+def fitted(request, mock_pymc_sample_module):
+    m = pathmc.model(SEM, data=_sem_frame(), formulation=request.param)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         m.fit(draws=40, tune=40, chains=2, random_seed=3)
@@ -358,11 +367,43 @@ class TestDoOnFactors:
         Within a draw, frozen factor scores would make predictive ``y3`` track
         the posterior ``F1`` row by row.
         """
+        if "F1" not in fitted._idata.posterior:
+            pytest.skip("a marginal posterior has no factor scores to freeze")
         result = fitted.do(set={"x": 0.0}, kind="predictive", random_seed=2)
         pred = result._ds["y3"].transpose("chain", "draw", "unit").values
         f1 = fitted._idata.posterior["F1"].transpose("chain", "draw", ...).values
         corr = [
             abs(np.corrcoef(p, f)[0, 1])
-            for p, f in zip(pred.reshape(-1, pred.shape[-1]), f1.reshape(-1, f1.shape[-1]))
+            for p, f in zip(
+                pred.reshape(-1, pred.shape[-1]), f1.reshape(-1, f1.shape[-1])
+            )
         ]
         assert float(np.mean(corr)) < 0.3
+
+
+def test_bernoulli_indicator_is_a_logistic_item():
+    """A binary indicator gets ``logit P(y=1) = intercept + loading * F``."""
+    rng = np.random.default_rng(4)
+    n = 80
+    f = rng.normal(size=n)
+    df = pd.DataFrame({
+        "y1": f + rng.normal(scale=0.5, size=n),
+        "y2": 0.8 * f + rng.normal(scale=0.5, size=n),
+        "u": (rng.random(n) < 1 / (1 + np.exp(-1.5 * f))).astype(int),
+    })
+    m = pathmc.model(
+        "F =~ y1 + y2 + u",
+        data=df,
+        families={"u": "bernoulli"},
+        formulation="conditional",
+    )
+    pmodel = m._pymc_model
+    point = _random_point(pmodel, 7)
+    v = _values(pmodel, point, ["F", "beta_u"])
+    preds = list(pmodel.coords["u_predictors"])
+    logit = (
+        v["beta_u"][preds.index("Intercept")] + v["beta_u"][preds.index("F")] * v["F"]
+    )
+    expected = stats.bernoulli.logpmf(df["u"], 1 / (1 + np.exp(-logit))).sum()
+    logp = pmodel.compile_logp(vars=[pmodel["u"]], jacobian=False)(point)
+    np.testing.assert_allclose(logp, expected, rtol=1e-8)

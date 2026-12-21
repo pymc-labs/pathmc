@@ -101,6 +101,7 @@ from pathmc.measurement import (
     identification_warnings,
 )
 from pathmc.parse import Spec, parse_spec
+from pathmc.sem import check_formulation, compile_marginal
 from pathmc.refute import PlaceboRefutationResult, refute_placebo as _refute_placebo
 from pathmc.sensitivity import SensitivityResult, compute_sensitivity
 from pathmc.scaling import (
@@ -540,10 +541,13 @@ class PathModel:
         *,
         initial_internal: Mapping[str, np.ndarray] | None = None,
         initial_explicit: bool = False,
+        formulation: str | None = None,
     ) -> None:
         from pathmc.priors import default_priors, merge_priors
 
         self._spec = spec
+        # "marginal" or "conditional" for a measurement model, None otherwise.
+        self._formulation = formulation
         self._graph_info = graph_info
         self._data = data
         self._panel_info = panel_info
@@ -689,7 +693,17 @@ class PathModel:
                     )
                 observations[var] = vals
 
-        if observations:
+        if self._formulation == "marginal":
+            # The conditional model stays the generative model behind do()
+            # and simulate(); estimation integrates the factors out.
+            self._pymc_model = compile_marginal(
+                self._spec,
+                self._data,
+                self._graph_info,
+                self._families,
+                self._priors,
+            )
+        elif observations:
             self._pymc_model = pm.observe(self._gen_model, observations)
         else:
             self._pymc_model = self._gen_model
@@ -3399,6 +3413,7 @@ def model(
     *,
     initial: Mapping[str, Any] | None = None,
     identification: str = "marker",
+    formulation: str | None = None,
     _initial_internal: Mapping[str, np.ndarray] | None = None,
     **kwargs: Any,
 ) -> PathModel:
@@ -3492,6 +3507,15 @@ def model(
         each factor at 1; write ``NA*y1`` to free it. ``"std_lv"`` frees
         every loading and fixes factor variances at 1. Ignored for models
         without ``=~``.
+    formulation : {"marginal", "conditional"} | None
+        Likelihood of a measurement model (``=~``). ``"marginal"`` (default)
+        integrates the factors out and fits one multivariate normal per row,
+        as lavaan and blavaan do; it needs a linear Gaussian model with
+        complete rows. ``"conditional"`` samples a score for every factor and
+        row, which allows missing values and any term the compiler supports.
+        Both create the same named parameters, and ``do()`` and
+        ``simulate()`` use the conditional generative model either way. Only
+        valid for models with ``=~``.
 
     _initial_internal
         Private. Refit passes already-normalized model-unit arrays when
@@ -3531,7 +3555,15 @@ def model(
     _reject_within_block_directed_edges(spec, caller="model")
     latent_set = set(latent) if latent is not None else set()
     _check_identification(identification)
+    if formulation is not None:
+        check_formulation(formulation)
+        if not spec.measurements:
+            raise ValueError(
+                "formulation= applies to measurement models only, and this "
+                "specification has no '=~' statement. Omit formulation=."
+            )
     if spec.measurements:
+        formulation = formulation or "marginal"
         spec, families = _prepare_measurement_model(
             spec,
             families,
@@ -3549,6 +3581,13 @@ def model(
         categorical_vars = fit_categorical_terms(spec, nw_data)
     graph_info = build_graph(spec, latent=latent_set, identification=identification)
     latent_set |= graph_info.latent_factors
+    if nw_data is not None:
+        clashes = sorted(graph_info.latent_factors & set(nw_data.columns))
+        if clashes:
+            raise ValueError(
+                f"Factor(s) {clashes} are also data columns, but a factor is "
+                "unobserved. Rename the factor or drop the column."
+            )
 
     has_lag_terms = any(
         term.lag_of is not None for reg in spec.regressions for term in reg.terms
@@ -3655,6 +3694,7 @@ def model(
         scaling_factors=scaling_factors,
         initial_internal=compiled_initial,
         initial_explicit=initial is not None or _initial_internal is not None,
+        formulation=formulation,
     )
     path_model._construction = {
         "spec_string": spec_string,
@@ -3665,6 +3705,7 @@ def model(
         "scaling": scaling,
         "initial": initial,
         "identification": identification,
+        "formulation": formulation,
         # Recorded for completeness only. _refit_permuted intentionally
         # rebuilds with the current merged self._priors (not this original
         # arg) so priors changed via set_priors() are honored on refit.
