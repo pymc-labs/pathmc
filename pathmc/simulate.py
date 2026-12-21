@@ -1597,30 +1597,35 @@ def _residual_predictive_sample_kwargs(
     graph_info: GraphInfo,
     intervened: dict[str, float | np.ndarray],
 ) -> dict[str, Any]:
-    """Resample residual-block joints and keep noisy descendant draws.
+    """Resample endogenous trace RVs so predictive draws follow ``do()``.
 
     The estimation model observes block members, so predictive ``do()``
-    samples a generative sibling. Those joints, and any non-intervened
-    endogenous free RVs, must be listed in ``sample_vars``: a posterior
-    that already contains them would otherwise freeze the estimation draws.
-    ``var_names`` keeps the noisy block slices in the posterior predictive.
+    samples a generative sibling. Those joints, any non-intervened
+    endogenous free RVs (stochastic latents) and the imputed rows of
+    partially observed outcomes must be listed in ``sample_vars``: a
+    posterior that already contains them would otherwise freeze the
+    estimation draws. ``var_names`` keeps every endogenous variable in the
+    posterior predictive. Returns no kwargs when nothing needs resampling.
     """
     joint_names = set(getattr(gen_model, "_pathmc_block_joint_rvs", ()))
-    if not joint_names:
-        return {}
     free_names = {rv.name for rv in do_model.free_RVs}
+    # Imputed rows of a partially observed endogenous variable are trace RVs
+    # too; leaving them out freezes the missing rows at their fitted values.
+    imputed = {
+        f"{var}_unobserved"
+        for var in graph_info.endogenous
+        if f"{var}_unobserved" in free_names
+    }
     resample = [
         name
         for name in sorted(free_names)
-        if name in joint_names or name in graph_info.endogenous
+        if name in joint_names or name in graph_info.endogenous or name in imputed
     ]
+    if not resample:
+        return {}
     # The sibling owns its own data nodes, so PyMC treats posterior
     # coefficients as stale unless they are explicitly frozen.
-    freeze = [
-        name
-        for name in sorted(free_names)
-        if name not in joint_names and name not in graph_info.endogenous
-    ]
+    freeze = [name for name in sorted(free_names) if name not in resample]
     var_names = []
     for var in graph_info.topological_order:
         if var not in graph_info.endogenous or var in intervened:

@@ -74,3 +74,35 @@ def test_predictive_do_on_latent_reaches_descendant(fitted):
 def test_do_on_latent_reports_set_value(fitted):
     result = fitted.do(set={"M": HI}, kind="mean")
     np.testing.assert_allclose(result.mean("M"), HI)
+
+
+def test_predictive_do_resamples_imputed_rows(fitted):
+    """Missing rows of an endogenous variable follow the intervention.
+
+    ``M_obs ~ 0 + 1*M`` has two thirds of its rows missing. Under
+    ``do(M=hi)`` every row of ``M_obs`` is centred on ``hi``; frozen posterior
+    imputations would leave the missing rows near the fitted values instead.
+    """
+    data = _latent_data()
+    missing = data["M_obs"].isna().to_numpy()
+    result = fitted.do(set={"M": HI}, kind="predictive", random_seed=2)
+    draws = result._ds["M_obs"]
+    observed_rows = float(draws.isel(unit=np.where(~missing)[0]).mean())
+    missing_rows = float(draws.isel(unit=np.where(missing)[0]).mean())
+    sigma = float(fitted._idata.posterior["sigma_M_obs"].mean())
+    assert abs(missing_rows - observed_rows) < 0.5 + 0.2 * sigma
+
+
+def test_predictive_do_through_latent_resamples_it(fitted):
+    """``do(X)`` moves ``Y`` through the latent by ``(hi - lo) * b_M * b_Y``.
+
+    A stochastic latent's per-row draws are trace RVs. Freezing them would
+    cut the path ``X -> M -> Y`` in predictive draws.
+    """
+    post = fitted._idata.posterior
+    b_m = post["beta_M"].sel(M_predictors="X").values
+    b_y = post["beta_Y"].sel(Y_predictors="M").values
+    expected = float(((HI - LO) * b_m * b_y).mean())
+    hi = fitted.do(set={"X": HI}, kind="predictive", random_seed=4).mean("Y")
+    lo = fitted.do(set={"X": LO}, kind="predictive", random_seed=4).mean("Y")
+    assert abs((hi - lo) - expected) < 0.1 * abs(expected) + 0.5
