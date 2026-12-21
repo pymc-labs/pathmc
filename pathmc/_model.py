@@ -1621,10 +1621,10 @@ class PathModel:
         idata = self._require_measurement_model("sem_report")
         assert self._data is not None
         table = parameter_frame(self._sem_rows(idata), hdi_prob=hdi_prob)
+        identification = (self._construction or {}).get("identification", "marker")
         unit = unit_variance_factors(self._spec)
-        identification = (
-            "std_lv" if unit == set(self._graph_info.latent_factors) else "marker"
-        )
+        if identification == "marker" and unit:
+            identification = f"marker; unit variance: {', '.join(sorted(unit))}"
         post = idata["posterior"]
         header = {
             "Observations": f"{len(self._data)}",

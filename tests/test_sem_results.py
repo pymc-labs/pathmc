@@ -552,6 +552,32 @@ def test_report_without_diagnostics_drops_their_columns(political):
     assert "PPP" not in report.header
 
 
+@pytest.mark.parametrize(
+    ("spec", "identification", "label"),
+    [
+        (CFA, "marker", "marker"),
+        (CFA, "std_lv", "std_lv"),
+        (
+            "F1 =~ NA*y1 + y2 + y3\nF2 =~ y4 + y5 + y6",
+            "marker",
+            "marker; unit variance: F1",
+        ),
+        (
+            "F1 =~ NA*y1 + y2 + y3\nF2 =~ NA*y4 + y5 + y6",
+            "marker",
+            "marker; unit variance: F1, F2",
+        ),
+    ],
+)
+def test_report_names_the_requested_identification(spec, identification, label):
+    m = _model(spec, identification=identification)
+    pmodel = m._pymc_model
+    post = _posterior(pmodel, [_random_raw(pmodel, seed) for seed in range(2)])
+    m._idata = xr.DataTree.from_dict({"posterior": post})
+    report = m.sem_report(fit=False)
+    assert report.header["Identification"] == label
+
+
 def test_report_html_and_markdown(political):
     report = political.sem_report(fit=False)
     page = report._repr_html_()
