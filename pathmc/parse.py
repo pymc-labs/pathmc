@@ -170,11 +170,19 @@ class Measurement:
     numeric prefix fixes it. ``free`` holds the indicators written ``NA*y``,
     which lavaan uses to free the loading that would otherwise become the
     factor's fixed marker.
+
+    ``resolved`` and ``marker`` are set by
+    :func:`~pathmc.measurement.expand_measurements`: ``marker`` is the
+    indicator whose fixed loading sets the factor's scale, or ``None`` when
+    the factor's variance is fixed at 1 instead. Other fixed loadings are
+    plain constraints.
     """
 
     factor: str
     indicators: list[Term]
     free: frozenset[str] = frozenset()
+    marker: str | None = None
+    resolved: bool = False
 
 
 @dataclass

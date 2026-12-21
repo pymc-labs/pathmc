@@ -71,6 +71,11 @@ F3 ~ F1
 F2 ~~ F3
 """
 
+FIXED_LOADINGS = """
+F =~ y1 + 0.5*y2 + y3 + 0*y4
+G =~ y5 + y6 + y7
+"""
+
 SECOND_ORDER = """
 F1 =~ y1 + y2 + y3
 F2 =~ y4 + y5 + y6
@@ -164,6 +169,8 @@ def _conditional_logpdf(matrices: sr.SEMMatrices, frame: pd.DataFrame) -> float:
         (OBSERVED_PATHS, "marker"),
         (DISTURBANCE_PAIR, "marker"),
         (SECOND_ORDER, "marker"),
+        (FIXED_LOADINGS, "marker"),
+        (FIXED_LOADINGS, "std_lv"),
     ],
 )
 @pytest.mark.parametrize("seed", [0, 1])
@@ -176,6 +183,24 @@ def test_reported_moments_reproduce_the_marginal_likelihood(spec, identification
     np.testing.assert_allclose(
         _conditional_logpdf(matrices, _frame()), expected, rtol=1e-8
     )
+
+
+@pytest.mark.parametrize("identification", ["marker", "std_lv"])
+def test_fixed_loadings_stay_at_their_values(identification):
+    m = _model(FIXED_LOADINGS, identification=identification)
+    pmodel = m._pymc_model
+    matrices = _matrices(m, _posterior(pmodel, [_random_raw(pmodel, 2)]))
+    a_matrix = matrices.A[0, 0]
+    assert a_matrix[matrices.index("y2"), matrices.index("F")] == pytest.approx(0.5)
+    assert a_matrix[matrices.index("y4"), matrices.index("F")] == 0.0
+    factor_var = matrices.S[0, 0][matrices.index("F"), matrices.index("F")]
+    names = {v.name for v in pmodel.deterministics}
+    if identification == "std_lv":
+        assert factor_var == pytest.approx(1.0)
+        assert "sigma_F" not in names
+    else:
+        assert a_matrix[matrices.index("y1"), matrices.index("F")] == 1.0
+        assert "sigma_F" in names
 
 
 def _scalar(post: xr.Dataset, name: str) -> float:

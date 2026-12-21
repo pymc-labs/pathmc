@@ -22,7 +22,13 @@ import pytest
 
 import pathmc
 from pathmc.graph import build_graph
-from pathmc.measurement import expand_measurements, measurement_info
+from pathmc.measurement import (
+    FactorAnchor,
+    expand_measurements,
+    factor_anchors,
+    measurement_info,
+    unit_variance_factors,
+)
 from pathmc.parse import Term, parse_spec
 
 from test_sem_parse import POLITICAL_DEMOCRACY
@@ -61,6 +67,44 @@ class TestExpansion:
         spec = expand_measurements(raw)
         assert _reg(spec, "y1").terms == [Term("F")]
         assert _reg(spec, "y2").terms == [Term("F", fixed_value=1.0)]
+
+    def test_other_fixed_loadings_are_constraints(self):
+        # lavaan fixes the first loading at 1 and keeps 0.5 on y2.
+        spec = expand_measurements(parse_spec("F =~ y1 + 0.5*y2 + y3"))
+        assert _reg(spec, "y1").terms == [Term("F", fixed_value=1.0)]
+        assert _reg(spec, "y2").terms == [Term("F", fixed_value=0.5)]
+        assert _reg(spec, "y3").terms == [Term("F")]
+        assert factor_anchors(spec) == {"F": FactorAnchor("y1", 1.0)}
+
+    def test_zero_loading_is_a_constraint_not_a_scale(self):
+        spec = expand_measurements(parse_spec("F =~ y1 + 0*y2 + y3"))
+        assert _reg(spec, "y1").terms == [Term("F", fixed_value=1.0)]
+        assert _reg(spec, "y2").terms == [Term("F", fixed_value=0.0)]
+        assert factor_anchors(spec) == {"F": FactorAnchor("y1", 1.0)}
+
+    def test_first_indicator_value_sets_the_scale(self):
+        spec = expand_measurements(parse_spec("F =~ 0.5*y1 + y2 + y3"))
+        assert factor_anchors(spec) == {"F": FactorAnchor("y1", 0.5)}
+        assert unit_variance_factors(spec) == set()
+
+    def test_zero_first_loading_with_no_other_scale_rejected(self):
+        with pytest.raises(ValueError, match="nothing sets its scale"):
+            factor_anchors(expand_measurements(parse_spec("F =~ 0*y1 + y2 + y3")))
+
+    def test_std_lv_keeps_unit_variance_with_fixed_loadings(self):
+        spec = expand_measurements(parse_spec("F =~ 0.5*y1 + y2 + y3"), "std_lv")
+        assert measurement_info(spec, "std_lv").markers == {"F": None}
+        assert _reg(spec, "y1").terms == [Term("F", fixed_value=0.5)]
+        assert unit_variance_factors(spec) == {"F"}
+        assert factor_anchors(spec) == {"F": FactorAnchor("y2", None)}
+        again = expand_measurements(spec, "marker")
+        assert again == spec
+        assert unit_variance_factors(again) == {"F"}
+
+    def test_unit_variance_needs_a_free_loading(self):
+        spec = expand_measurements(parse_spec("F =~ 0.5*y1 + 0.5*y2"), "std_lv")
+        with pytest.raises(ValueError, match="(?i)free at least one"):
+            factor_anchors(spec)
 
     def test_labeled_marker_rejected(self):
         with pytest.raises(ValueError, match="NA\\*y1"):
@@ -106,6 +150,21 @@ class TestExpansion:
     def test_self_variance_is_dropped(self):
         spec = expand_measurements(parse_spec("F =~ y1 + y2 + y3\ny1 ~~ y1"))
         assert spec.residual_covs == []
+
+    def test_free_factor_variance_is_dropped(self):
+        spec = expand_measurements(parse_spec("F =~ y1 + y2 + y3\nF ~~ F"))
+        assert spec.residual_covs == []
+
+    @pytest.mark.parametrize(
+        ("text", "identification"),
+        [
+            ("F =~ y1 + y2 + y3\nF ~~ F", "std_lv"),
+            ("F =~ NA*y1 + y2 + y3\nF ~~ F", "marker"),
+        ],
+    )
+    def test_unit_factor_variance_statement_rejected(self, text, identification):
+        with pytest.raises(ValueError, match="fixed at 1"):
+            expand_measurements(parse_spec(text), identification)
 
 
 class TestGraph:

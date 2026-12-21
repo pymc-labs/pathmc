@@ -22,9 +22,11 @@ structural model whose factors are latent nodes. This module works from a
 Conventions follow lavaan's ``sem()``/``cfa()`` defaults:
 
 - ``identification="marker"`` fixes the first loading of each factor at 1
-  unless that indicator is written ``NA*y`` or carries its own fixed value.
-- ``identification="std_lv"`` leaves every loading free; the compiler then
-  fixes factor (disturbance) variances at 1.
+  unless that indicator is written ``NA*y`` or carries its own fixed value,
+  which then sets the scale. Other fixed loadings (``0*y``, ``0.5*y``) are
+  constraints and do not change which loading sets the scale.
+- ``identification="std_lv"`` fixes factor (disturbance) variances at 1;
+  fixed loadings stay constraints.
 - Factor regressions have no intercept: latent means are fixed at 0 while
   indicator intercepts are free.
 """
@@ -51,8 +53,10 @@ class MeasurementInfo:
         Indicators of each factor, in specification order. An indicator may
         itself be a factor (second-order model).
     markers : dict[str, str | None]
-        The indicator whose loading fixes each factor's scale, or ``None``
-        when no loading is fixed (``std_lv``, or every loading freed).
+        The indicator whose fixed loading sets each factor's scale, or
+        ``None`` when the factor's variance is fixed at 1 instead
+        (``std_lv``, or the first loading freed with ``NA*`` and no other
+        loading fixed at a non-zero value).
     """
 
     latent_factors: tuple[str, ...]
@@ -82,7 +86,11 @@ def measurement_info(spec: Spec, identification: str = "marker") -> MeasurementI
     markers: dict[str, str | None] = {}
     for m in spec.measurements:
         indicators[m.factor] = tuple(t.variable for t in m.indicators)
-        markers[m.factor] = _marker(m.factor, m.indicators, m.free, identification)
+        markers[m.factor] = (
+            m.marker
+            if m.resolved
+            else _marker(m.factor, m.indicators, m.free, identification)
+        )
     return MeasurementInfo(
         latent_factors=tuple(indicators), indicators=indicators, markers=markers
     )
@@ -94,23 +102,35 @@ def _marker(
     free: frozenset[str],
     identification: str,
 ) -> str | None:
-    """Return the indicator whose loading is fixed, applying lavaan's rules."""
-    fixed = [t.variable for t in terms if t.fixed_value is not None]
-    if fixed:
-        return fixed[0]
+    """Return the indicator whose loading sets the scale, by lavaan's rules.
+
+    The first indicator sets the scale (at 1, or at its own fixed value)
+    unless it is freed with ``NA*`` or fixed at 0. Then the first loading
+    fixed at a non-zero value does. Other fixed loadings are constraints.
+    """
     if identification == "std_lv":
         return None
     first = terms[0]
+    if first.variable not in free:
+        if first.fixed_value is None:
+            if first.label is not None:
+                raise ValueError(
+                    f"The first indicator '{first.variable}' of factor "
+                    f"'{factor}' carries the label '{first.label}', but marker "
+                    "identification fixes its loading at 1. Write NA*"
+                    f"{first.variable} to free it, move the label to another "
+                    "indicator, or pass identification='std_lv'."
+                )
+            return first.variable
+        if first.fixed_value != 0:
+            return first.variable
+    scaled = [t.variable for t in terms if t.fixed_value]
+    if scaled:
+        return scaled[0]
     if first.variable in free:
         return None
-    if first.label is not None:
-        raise ValueError(
-            f"The first indicator '{first.variable}' of factor '{factor}' "
-            f"carries the label '{first.label}', but marker identification "
-            "fixes its loading at 1. Write NA*"
-            f"{first.variable} to free it, move the label to another "
-            "indicator, or pass identification='std_lv'."
-        )
+    # The first loading is fixed at 0 and nothing else sets the scale;
+    # factor_anchors() reports it.
     return first.variable
 
 
@@ -189,6 +209,16 @@ def expand_measurements(spec: Spec, identification: str = "marker") -> Spec:
         )
 
     sem_vars = factors | info.observed_indicators
+    for rc in spec.residual_covs:
+        if rc.var1 == rc.var2 and info.markers.get(rc.var1, "") is None:
+            raise ValueError(
+                f"'{rc.var1} ~~ {rc.var1}' asks for the variance of factor "
+                f"'{rc.var1}', but its variance is fixed at 1 to set its "
+                f"scale. Remove the statement, or fix one loading of "
+                f"'{rc.var1}' (identification='marker' without NA* on its "
+                "first indicator) to estimate the variance."
+            )
+    # A free variance restated with 'y ~~ y' is redundant, as in lavaan.
     residual_covs: list[ResidualCov] = [
         rc
         for rc in spec.residual_covs
@@ -210,6 +240,8 @@ def expand_measurements(spec: Spec, identification: str = "marker") -> Spec:
                 for t in m.indicators
                 if t.variable != info.markers[m.factor] and t.fixed_value is None
             ),
+            marker=info.markers[m.factor],
+            resolved=True,
         )
         for m in spec.measurements
     ]
@@ -345,44 +377,33 @@ def path_residual_covs(spec: Spec) -> list[ResidualCov]:
 
 
 def unit_variance_factors(spec: Spec) -> set[str]:
-    """Factors with no fixed loading, whose (disturbance) variance is fixed at 1.
+    """Factors whose (disturbance) variance is fixed at 1 to set their scale.
 
-    Read from an expanded spec, where a marker loading is a fixed term. This
-    covers every factor under ``identification="std_lv"`` and a factor whose
-    loadings were all freed with ``NA*`` under marker identification.
+    Read from an expanded spec, which records each factor's scale. This
+    covers every factor under ``identification="std_lv"``, whatever its
+    fixed loadings, and a factor whose first loading was freed with ``NA*``
+    while no other loading is fixed at a non-zero value.
     """
-    indicators = {
-        m.factor: {t.variable for t in m.indicators} for m in spec.measurements
-    }
-    scaled = {
-        term.variable
-        for reg in spec.regressions
-        for term in reg.terms
-        if term.variable in indicators
-        and reg.lhs in indicators[term.variable]
-        and term.fixed_value is not None
-    }
-    return set(indicators) - scaled
+    return {f for f, marker in measurement_info(spec).markers.items() if marker is None}
 
 
 def sign_anchors(spec: Spec) -> dict[str, set[str]]:
     """Indicators whose loading carries the sign of a unit-variance factor.
 
     With the factor variance fixed at 1, ``(F, loadings)`` and
-    ``(-F, -loadings)`` fit equally well. The first indicator's loading is
-    kept positive (``lambda_marker_{factor}``) so the posterior has one
-    mode. Read from an expanded spec.
+    ``(-F, -loadings)`` fit equally well. The first free loading is
+    reported positive (``lambda_marker_{factor}``) so both modes report the
+    same values. Read from an expanded spec.
 
     Returns
     -------
     dict[str, set[str]]
         Anchor indicator to the factors it signs.
     """
-    unit = unit_variance_factors(spec)
     anchors: dict[str, set[str]] = {}
-    for m in spec.measurements:
-        if m.factor in unit:
-            anchors.setdefault(m.indicators[0].variable, set()).add(m.factor)
+    for factor, anchor in factor_anchors(spec).items():
+        if anchor.fixed is None:
+            anchors.setdefault(anchor.indicator, set()).add(factor)
     return anchors
 
 
@@ -407,32 +428,42 @@ class FactorAnchor:
 def factor_anchors(spec: Spec) -> dict[str, FactorAnchor]:
     """The anchor of every factor, read from an expanded spec.
 
-    A factor with a fixed loading is anchored by its first non-zero fixed
-    loading (the marker). A unit-variance factor is anchored by its first
-    indicator, whose loading is reported positive.
+    A factor scaled by a fixed loading is anchored by that loading (the
+    marker). A unit-variance factor is anchored by its first free loading,
+    which is reported positive.
 
     Raises
     ------
     ValueError
-        If every fixed loading of a factor is 0, which leaves its scale
-        unidentified.
+        If the loading that should set a factor's scale is fixed at 0, or a
+        unit-variance factor has no free loading.
     """
-    unit = unit_variance_factors(spec)
+    markers = measurement_info(spec).markers
     anchors: dict[str, FactorAnchor] = {}
     for m in spec.measurements:
-        if m.factor in unit:
-            anchors[m.factor] = FactorAnchor(m.indicators[0].variable, None)
+        marker = markers[m.factor]
+        if marker is None:
+            free = [t.variable for t in m.indicators if t.fixed_value is None]
+            if not free:
+                raise ValueError(
+                    f"Every loading of factor '{m.factor}' is fixed, but its "
+                    "variance is fixed at 1 too, so pathmc has no loading to "
+                    "carry the factor's sign. Free at least one loading, or "
+                    "use identification='marker' so a fixed loading sets the "
+                    "scale."
+                )
+            anchors[m.factor] = FactorAnchor(free[0], None)
             continue
-        scaled = [t for t in m.indicators if t.fixed_value]
-        if not scaled:
+        term = next(t for t in m.indicators if t.variable == marker)
+        if not term.fixed_value:
             raise ValueError(
-                f"Every fixed loading of factor '{m.factor}' is 0, so nothing "
-                "sets its scale. Fix one loading at a non-zero value, or free "
-                "them all (NA*) so its variance is fixed at 1."
+                f"The loading of '{marker}' sets the scale of factor "
+                f"'{m.factor}' but is fixed at 0, so nothing sets its scale. "
+                "Fix it at a non-zero value, fix another loading at a "
+                "non-zero value, or free them all (NA*) so the factor's "
+                "variance is fixed at 1."
             )
-        value = scaled[0].fixed_value
-        assert value is not None
-        anchors[m.factor] = FactorAnchor(scaled[0].variable, float(value))
+        anchors[m.factor] = FactorAnchor(marker, float(term.fixed_value))
     return anchors
 
 
