@@ -26,6 +26,7 @@ from pathmc.measurement import (
     FactorAnchor,
     expand_measurements,
     factor_anchors,
+    sign_anchors,
     measurement_info,
     unit_variance_factors,
 )
@@ -91,18 +92,28 @@ class TestExpansion:
         with pytest.raises(ValueError, match="nothing sets its scale"):
             factor_anchors(expand_measurements(parse_spec("F =~ 0*y1 + y2 + y3")))
 
-    def test_std_lv_keeps_unit_variance_with_fixed_loadings(self):
-        spec = expand_measurements(parse_spec("F =~ 0.5*y1 + y2 + y3"), "std_lv")
-        assert measurement_info(spec, "std_lv").markers == {"F": None}
-        assert _reg(spec, "y1").terms == [Term("F", fixed_value=0.5)]
+    @pytest.mark.parametrize(
+        "statement",
+        ["F =~ 0.5*y1 + y2 + y3", "F =~ y1 + 0.5*y2 + y3", "F =~ 0.5*y1 + 0.5*y2"],
+    )
+    def test_std_lv_with_a_nonzero_fixed_loading_rejected(self, statement):
+        # The fixed loading pins the factor's sign while its variance is 1,
+        # which leaves a wrong-sign local mode that chains cannot leave.
+        with pytest.raises(NotImplementedError, match="identification='marker'"):
+            expand_measurements(parse_spec(statement), "std_lv")
+
+    def test_std_lv_zero_fixed_loading_leaves_the_sign_free(self):
+        spec = expand_measurements(parse_spec("F =~ 0*y1 + y2 + y3"), "std_lv")
+        assert _reg(spec, "y1").terms == [Term("F", fixed_value=0.0)]
         assert unit_variance_factors(spec) == {"F"}
         assert factor_anchors(spec) == {"F": FactorAnchor("y2", None)}
+        assert sign_anchors(spec) == {"y2": {"F"}}
         again = expand_measurements(spec, "marker")
         assert again == spec
         assert unit_variance_factors(again) == {"F"}
 
     def test_unit_variance_needs_a_free_loading(self):
-        spec = expand_measurements(parse_spec("F =~ 0.5*y1 + 0.5*y2"), "std_lv")
+        spec = expand_measurements(parse_spec("F =~ 0*y1 + 0*y2"), "std_lv")
         with pytest.raises(ValueError, match="(?i)free at least one"):
             factor_anchors(spec)
 

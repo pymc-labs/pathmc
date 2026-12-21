@@ -76,6 +76,11 @@ F =~ y1 + 0.5*y2 + y3 + 0*y4
 G =~ y5 + y6 + y7
 """
 
+ZERO_LOADING = """
+F =~ y1 + y2 + y3 + 0*y4
+G =~ y5 + y6 + y7
+"""
+
 SECOND_ORDER = """
 F1 =~ y1 + y2 + y3
 F2 =~ y4 + y5 + y6
@@ -170,7 +175,7 @@ def _conditional_logpdf(matrices: sr.SEMMatrices, frame: pd.DataFrame) -> float:
         (DISTURBANCE_PAIR, "marker"),
         (SECOND_ORDER, "marker"),
         (FIXED_LOADINGS, "marker"),
-        (FIXED_LOADINGS, "std_lv"),
+        (ZERO_LOADING, "std_lv"),
     ],
 )
 @pytest.mark.parametrize("seed", [0, 1])
@@ -185,22 +190,30 @@ def test_reported_moments_reproduce_the_marginal_likelihood(spec, identification
     )
 
 
-@pytest.mark.parametrize("identification", ["marker", "std_lv"])
-def test_fixed_loadings_stay_at_their_values(identification):
-    m = _model(FIXED_LOADINGS, identification=identification)
+def test_fixed_loadings_stay_at_their_values():
+    m = _model(FIXED_LOADINGS)
     pmodel = m._pymc_model
     matrices = _matrices(m, _posterior(pmodel, [_random_raw(pmodel, 2)]))
     a_matrix = matrices.A[0, 0]
     assert a_matrix[matrices.index("y2"), matrices.index("F")] == pytest.approx(0.5)
     assert a_matrix[matrices.index("y4"), matrices.index("F")] == 0.0
+    assert a_matrix[matrices.index("y1"), matrices.index("F")] == 1.0
+    assert "sigma_F" in {v.name for v in pmodel.deterministics}
+
+
+def test_std_lv_zero_loading_stays_at_zero_with_unit_variance():
+    m = _model(ZERO_LOADING, identification="std_lv")
+    pmodel = m._pymc_model
+    matrices = _matrices(m, _posterior(pmodel, [_random_raw(pmodel, 2)]))
+    assert matrices.A[0, 0][matrices.index("y4"), matrices.index("F")] == 0.0
     factor_var = matrices.S[0, 0][matrices.index("F"), matrices.index("F")]
-    names = {v.name for v in pmodel.deterministics}
-    if identification == "std_lv":
-        assert factor_var == pytest.approx(1.0)
-        assert "sigma_F" not in names
-    else:
-        assert a_matrix[matrices.index("y1"), matrices.index("F")] == 1.0
-        assert "sigma_F" in names
+    assert factor_var == pytest.approx(1.0)
+    assert "sigma_F" not in {v.name for v in pmodel.deterministics}
+
+
+def test_std_lv_with_a_nonzero_fixed_loading_is_rejected():
+    with pytest.raises(NotImplementedError, match="identification='marker'"):
+        _model(FIXED_LOADINGS, identification="std_lv")
 
 
 def _scalar(post: xr.Dataset, name: str) -> float:

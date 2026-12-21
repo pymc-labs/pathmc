@@ -502,3 +502,37 @@ class TestWheaton:
     )
     def test_std_all(self, wheaton, lhs, op, rhs, reference):
         _close(wheaton.table().loc[(lhs, op, rhs), "std_all"], reference)
+
+
+def _exact_moment_frame(cov: np.ndarray, n: int, seed: int = 0) -> pd.DataFrame:
+    """Rows whose ML (``ddof=0``) sample covariance is exactly *cov*."""
+    rng = np.random.default_rng(seed)
+    z = rng.normal(size=(n, len(cov)))
+    z -= z.mean(axis=0)
+    z = z @ np.linalg.inv(np.linalg.cholesky(z.T @ z / n)).T
+    y = z @ np.linalg.cholesky(cov).T
+    return pd.DataFrame(y + 1.0, columns=[f"x{i}" for i in range(1, len(cov) + 1)])
+
+
+@pytest.mark.parametrize("sign", [-1.0, 1.0])
+@pytest.mark.parametrize(
+    ("statement", "loadings", "free"),
+    [
+        # x1 is the marker and x2's 0.5 is a constraint; x3 loads freely.
+        ("F =~ x1 + 0.5*x2 + x3", [1.0, 0.5, 0.8], "x3"),
+        # x1's 0.5 is the marker; x2 loads freely.
+        ("F =~ 0.5*x1 + x2 + x3", [0.5, 0.8, 0.7], "x2"),
+    ],
+)
+def test_fixed_loadings_allow_either_sign_on_a_free_one(
+    statement, loadings, free, sign
+):
+    # The data reproduce a covariance with factor SD 0.8 exactly, so the ML
+    # fit must recover the free loading's sign and the factor SD.
+    lam = np.array(loadings)
+    lam[int(free[1:]) - 1] *= sign
+    cov = 0.64 * np.outer(lam, lam) + np.diag([0.6, 0.5, 0.4])
+    fit = MLFit(pathmc.model(statement, data=_exact_moment_frame(cov, n=400)))
+    assert fit.chi_square() < 1e-6
+    assert fit.beta(free, "F") == pytest.approx(lam[int(free[1:]) - 1], abs=1e-4)
+    assert float(fit.values["sigma_F"]) == pytest.approx(0.8, abs=1e-4)

@@ -165,6 +165,9 @@ def expand_measurements(spec: Spec, identification: str = "marker") -> Spec:
     ValueError
         If a loading is declared both by ``=~`` and by a regression, or the
         marker indicator carries a label under marker identification.
+    NotImplementedError
+        If a unit-variance factor (``identification="std_lv"``) has a
+        loading fixed at a non-zero value.
     """
     if not spec.measurements:
         return spec
@@ -207,6 +210,20 @@ def expand_measurements(spec: Spec, identification: str = "marker") -> Spec:
                 lhs=lhs, terms=new_terms + user_terms, has_intercept=has_intercept
             )
         )
+
+    for m in spec.measurements:
+        pinned = [t for t in m.indicators if t.fixed_value]
+        if info.markers[m.factor] is None and pinned:
+            raise NotImplementedError(
+                f"Factor '{m.factor}' has unit variance and the loading of "
+                f"'{pinned[0].variable}' fixed at {pinned[0].fixed_value:g}, "
+                "which fixes the factor's sign. pathmc cannot yet sample such "
+                "a factor reliably: chains can stick in a mode where every "
+                "free loading has the wrong sign. Use "
+                "identification='marker', where that loading sets the "
+                "factor's scale and its variance is estimated, or free the "
+                "loading."
+            )
 
     sem_vars = factors | info.observed_indicators
     for rc in spec.residual_covs:
@@ -387,9 +404,9 @@ def unit_variance_factors(spec: Spec) -> set[str]:
     """Factors whose (disturbance) variance is fixed at 1 to set their scale.
 
     Read from an expanded spec, which records each factor's scale. This
-    covers every factor under ``identification="std_lv"``, whatever its
-    fixed loadings, and a factor whose first loading was freed with ``NA*``
-    while no other loading is fixed at a non-zero value.
+    covers every factor under ``identification="std_lv"`` (whose fixed
+    loadings may only be 0) and a factor whose first loading was freed with
+    ``NA*`` while no other loading is fixed at a non-zero value.
     """
     return {f for f, marker in measurement_info(spec).markers.items() if marker is None}
 
@@ -453,11 +470,9 @@ def factor_anchors(spec: Spec) -> dict[str, FactorAnchor]:
             free = [t.variable for t in m.indicators if t.fixed_value is None]
             if not free:
                 raise ValueError(
-                    f"Every loading of factor '{m.factor}' is fixed, but its "
-                    "variance is fixed at 1 too, so pathmc has no loading to "
-                    "carry the factor's sign. Free at least one loading, or "
-                    "use identification='marker' so a fixed loading sets the "
-                    "scale."
+                    f"Every loading of factor '{m.factor}' is fixed at 0, so "
+                    "the factor does not enter the model. Free at least one "
+                    "loading."
                 )
             anchors[m.factor] = FactorAnchor(free[0], None)
             continue

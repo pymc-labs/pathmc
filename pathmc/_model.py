@@ -4085,8 +4085,9 @@ def model(
         How a measurement model (``=~``) fixes each factor's scale.
         ``"marker"`` (default, lavaan's ``sem()``) fixes the first loading of
         each factor at 1; write ``NA*y1`` to free it. ``"std_lv"`` frees
-        every loading and fixes factor variances at 1. Ignored for models
-        without ``=~``.
+        every loading and fixes factor variances at 1; a loading may then be
+        fixed only at 0, and a non-zero fixed loading raises
+        ``NotImplementedError``. Ignored for models without ``=~``.
     formulation : {"marginal", "conditional"} | None
         Likelihood of a measurement model (``=~``). ``"marginal"`` (default)
         integrates the factors out and fits one multivariate normal per row,

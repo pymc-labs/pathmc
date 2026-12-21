@@ -195,6 +195,7 @@ The average treatment effect of a unit shift equals the corresponding entry of `
 - Fixed or labeled covariances (`F1 ~~ 0*F2`) and `~~` on a unit-variance disturbance are rejected with an error that suggests an alternative.
 - `~~` between an indicator or factor and an observed path variable that is neither (`y1 ~~ z`) is rejected; lavaan frees that covariance. In a measurement model `~~` pairs two indicators, two factors or two path variables.
 - A factor with every loading freed (`NA*`) gets unit variance automatically; lavaan needs `F ~~ 1*F`.
+- Under `identification="std_lv"` a loading may be fixed only at 0. lavaan also accepts a non-zero fixed loading such as `F =~ 0.5*x1 + x2`, which fixes both the factor's variance and that loading, a testable constraint rather than a choice of scale. pathmc raises instead, because that combination fixes the factor's sign and chains can stick in a mode where every free loading has the wrong sign. Use `identification="marker"`, where the fixed loading sets the scale and the factor's variance is estimated, or free the loading.
 - Intercepts are always free and factor means are fixed at 0, so pathmc counts one more parameter per indicator than lavaan's default `cfa()` and also counts the means as moments. The degrees of freedom agree.
 - The fit measures are Bayesian (per draw); there is no CFI or TLI.
 
