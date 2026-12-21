@@ -70,7 +70,7 @@ adj.fit(draws=1000, chains=2)
 adj.ate(values=(0, 1))
 ```
 
-The DSL mirrors lavaan: `~` defines a regression of an outcome on its parents, `label*var` attaches a name to a coefficient, and `:=` defines derived quantities (such as an indirect/mediated effect) that are tracked with full posterior uncertainty.
+The DSL mirrors lavaan: `~` defines a regression of an outcome on its parents, `label*var` attaches a name to a coefficient, and `:=` defines derived quantities (such as an indirect/mediated effect) that are tracked with full posterior uncertainty. `=~` defines a latent factor measured by observed indicators, so the same model can be a CFA or a full SEM.
 
 ## Overview talk
 
@@ -83,6 +83,7 @@ The DSL mirrors lavaan: `~` defines a regression of an outcome on its parents, `
 | Capability | What it lets you do |
 | --- | --- |
 | Model specification | Write structural equations in a compact lavaan-style formula language, with labeled coefficients and derived quantities such as mediated effects. |
+| Latent variable models | Fit confirmatory factor analyses and structural equation models with `=~`, check them with posterior predictive fit measures, and report them in lavaan's layout with `sem_report()`. |
 | Bayesian estimation | Fit with full-posterior MCMC and get coefficient and effect summaries, including standardized effects, all with quantified uncertainty. |
 | Causal identification | Check whether an effect is identifiable from your DAG, find valid adjustment sets, and get warned about collider bias. |
 | Regression adjustment | Derive a backdoor adjustment set from the DAG, fit a single outcome equation via `adjustment_model()`, and estimate ATE/ATT/ATU/CATE by outcome-regression standardization. |

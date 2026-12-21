@@ -61,6 +61,7 @@ The DSL is lavaan-inspired:
 
 - `Y ~ X` — regression
 - `Y ~~ X` — residual covariance
+- `F =~ y1 + y2 + y3` — latent factor `F` measured by indicators `y1..y3` (CFA/SEM)
 - `indirect := a*b` — defined parameter
 - `a*X` — labeled coefficient
 - Transforms: `adstock(x, decay=theta)`, `logistic_saturation(x, lam=lam)`; equivalent formula-string pipes such as `x |> adstock(decay=theta) |> logistic_saturation(lam=lam)`. Group a coefficient-prefixed chain: `a*(x |> adstock(decay=theta))`.
@@ -111,6 +112,16 @@ The DSL is lavaan-inspired:
 | Sensitivity analysis (unmeasured confounding)     | `m.sensitivity(outcome, treatment)`                    |
 | Placebo refutation of an estimated effect         | `m.refute_placebo(outcome, treatment)`                 |
 | Simulate from a fully-specified model             | `pathmc.simulate(spec, data, params=...)`              |
+| Latent factor (CFA / SEM measurement model)       | `F =~ y1 + y2 + y3` in the spec                        |
+| Fix factor variances to 1 instead of first loadings | `pathmc.model(spec, data=df, identification="std_lv")` |
+| Sample factor scores jointly with the parameters  | `pathmc.model(spec, data=df, formulation="conditional")` |
+| lavaan-style results table (publication format)   | `m.sem_report()` (`.to_latex()`, `.to_markdown()`)     |
+| Tidy parameter estimates with std.all             | `m.parameter_table()`                                  |
+| Posterior predictive fit (PPP, SRMR, BRMSEA)      | `m.fit_measures()`                                     |
+| Factor scores                                     | `m.factor_scores(kind="eap")`                          |
+| Total effects through every path                  | `m.total_effects()`                                    |
+| Model-implied mean and covariance                 | `m.implied_moments()`                                  |
+| Compare SEMs by LOO                               | `az.compare({...}, var_name="sem_obs")`                |
 
 ## Gotchas
 
@@ -133,9 +144,8 @@ The DSL is lavaan-inspired:
 4. **The DSL is lavaan-*inspired*, not a 1:1 reimplementation.**
    `~`, `~~`, `:=`, and labeled coefficients all work. A `:=` name must
    not match a coefficient label (`a := a * 2` is rejected; use a
-   distinct name such as `twice := a * 2`). Latent-variable
-   measurement models (`=~`) are out of scope in v0.1 — see the user
-   guide for the full operator list.
+   distinct name such as `twice := a * 2`). `=~` defines a latent
+   factor; see gotcha 14. See the user guide for the full operator list.
 5. **`Prior` is re-exported from `pymc_extras` for convenience.**
    `from pathmc import Prior` is a shortcut for
    `from pymc_extras.prior import Prior`. The canonical reference and
@@ -198,6 +208,8 @@ The DSL is lavaan-inspired:
 
 13. **Residual covariance works with Gaussian panel dynamics.** Complete observed Gaussian panels support `~~` together with `lag()` and geometric `adstock()`, including nested transforms. For example, `online ~ adstock(tv, decay=theta_tv) + lag(online); store ~ adstock(tv, decay=theta_tv) + lag(store); online ~~ store` uses `beta_online=[1, 0.8, 0.4]`, `beta_store=[2, 0.5, 0.2]`, `theta_tv=0.6`, and packed `chol_online_store=[1, 0.6, 0.8]` in `simulate()`. Members sort lexicographically, with row-major lower-triangle packing and positive diagonals. Covariance is global; innovations are independent across unit/time/block before temporal propagation. The template omits member `sigma`s; configure their marginal scale priors through `sigma_{member}`. Descendants consume realized states. One-step predictions condition on observed parents/history, while prior prediction, free-running prediction, and predictive hard `do(set=...)` generate correlated trajectories. Hard holds retain unheld members' marginal noise; NaN releases resume their equations. Mean `do()` uses zero process noise. Scaling converts covariance by `D @ Sigma @ D`. Latent nodes, any non-Gaussian equation, missing fitting outcomes, within-block directed dependencies (including cross-member lags), singleton/exogenous endpoints, and `policy=` are excluded. `~~` alone does not identify causal effects.
 
+14. **`=~` builds a linear CFA/SEM; read results from the reported names.** Factors must not be data columns; every indicator must be. Put all of a factor's indicators, cross-loadings included, in one `=~` statement: a second `F =~ ...` raises `DuplicateEquationError`. The first loading is fixed at 1 by default (`identification="std_lv"` fixes factor variances instead). Between indicators or factor disturbances, `~~` frees only the named pair (`y2 ~~ y4 + y6` frees two covariances, not `y4 ~~ y6`); between non-indicator observed variables it still forms an LKJ block. `y ~~ y` variances and fixed or labeled covariances (`F1 ~~ 0*F2`) are rejected. The default `formulation="marginal"` integrates the factors out and needs Gaussian indicators with no missing values. Use `formulation="conditional"` for Bernoulli indicators, missing data or transforms, and give it more tuning steps. Factors are sampled at unit variance with a raw anchor loading: set priors on `lambda_marker_{F}_raw`, `beta_{v}_raw` and `sigma_{indicator}` (see `m.priors()`), and check r-hat on the reported Deterministics (`beta_*`, `sigma_{F}`, `chol_*_corr`, `rescov_corr`), never on `_raw` names. The posterior mean of `fit_measures().chi2` is not lavaan's ML chi-square. Judge fit by `ppp` and compare models with LOO on `var_name="sem_obs"`. `panel=`, `pooling=`, `scaling=`, `falsify()`, `sensitivity()`, `refute_placebo()` and `counterfactual()` reject measurement models.
+
 ## Capabilities and boundaries
 
 **Agents using pathmc can:**
@@ -205,6 +217,10 @@ The DSL is lavaan-inspired:
 - Write spec strings in the DSL (regressions, residual covariances,
   defined parameters, labeled coefficients, transforms, categorical
   predictors via inference or `C(...)`).
+- Fit linear CFA and SEM models with `=~` (cross-loadings, MIMIC,
+  second-order factors, pairwise residual covariances), report them
+  with `sem_report()`, check fit with `fit_measures()`, and run `do()`
+  on a latent factor.
 - Configure custom priors via `Prior` objects from `pymc_extras`.
 - Run `fit()` with PyMC's NUTS sampler (or `nutpie` / `numpyro` via
   the `samplers` extra).
@@ -241,8 +257,12 @@ The DSL is lavaan-inspired:
 
 **Out of scope (do not attempt):**
 
-- **Latent variables / SEM measurement models** (the `=~` operator).
-  Out of scope in v0.1; on the post-v1 roadmap.
+- **Multi-group SEM, measurement invariance, equality constraints by
+  shared labels, FIML for missing indicators, free latent means, latent
+  interactions, and panel or scaled measurement models.** These raise or
+  are not offered; do not emulate them with workarounds. For a
+  non-Gaussian indicator other than Bernoulli, check the fit yourself:
+  only Bernoulli indicators are tested.
 - **Categorical labels in the interpret API** (`predictions()`,
   `comparisons()`, `slopes()`, `att()`, `atu()`, `effect()`). Use
   `m.do(set={"region": "south"})`, `m.ate("Y", "region", values=(a, b))`,

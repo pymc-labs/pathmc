@@ -49,6 +49,11 @@ pathmc/
   scaling.py      # Scaling layer for heterogeneous units (Scaling, ScalingFactors)
   priors.py       # default_priors(), merge_priors(); Prior-based config
   residuals.py    # Residual covariance structures (LKJ Cholesky, pluggable)
+  measurement.py  # =~ expansion, factor names, identification warnings (Spec only)
+  factor_scale.py # Raw (sampled) vs reported factor-scale parameter names
+  sem.py          # RAM matrices, implied moments, marginal SEM likelihood
+  sem_results.py  # Parameter table, fit measures, factor scores (NumPy)
+  sem_report.py   # SEMReport: publication tables (HTML, LaTeX, Markdown)
   idata.py        # Internal ArviZ InferenceData accessors
   exceptions.py   # CycleError, DuplicateEquationError, etc.
   _model.py       # PathModel; model() and simulate() defined here, re-exported from __init__.py

@@ -1,0 +1,67 @@
+# ADR 0001: Latent measurement models (`=~`)
+
+**Status:** accepted
+
+## Context
+
+pathmc began as observed-variable path analysis: every variable in the DAG is a data column or a deterministic function of its parents. Confirmatory factor analysis (CFA) and structural equation models (SEM) with latent factors need three things the path layer lacked:
+
+- a measurement operator, lavaan's `F =~ y1 + y2 + y3`;
+- a likelihood that does not require a value of every factor for every row;
+- outputs that SEM readers expect, such as loadings, standardised solutions, fit indices and factor scores.
+
+lavaan and blavaan set the conventions users will compare against. Two implementations written directly in PyMC guided the design: the structural causal models chapter of *Bayesian Causal Inference* (Vincent and Forde) and the PyMC example "Bayesian Structural Equation Modelling". Both build loading, path and residual matrices by hand, and both compare the conditional and marginal formulations.
+
+## Decisions
+
+### 1. `=~` is rewritten into regressions
+
+`F =~ y1 + l2*y2 + y3` parses to a `Measurement` node, and `expand_measurements()` rewrites it to `y1 ~ 1*F`, `y2 ~ l2*F` and `y3 ~ F`, with `F` latent. Fixed coefficients, labels, `:=`, the graph, the identification queries and `do()` then work unchanged. Cross-loadings, MIMIC models, observed mediators and outcomes of factors, and second-order factors follow from the rewrite. A factor's indicators must be listed in one `=~` statement.
+
+### 2. The marginal likelihood is the default; the conditional model generates
+
+`formulation="marginal"` (the default) integrates the factors out. Every endogenous variable and every exogenous factor is stacked in the reticular action model (RAM), which gives `mu(x) = (I - A)^-1 (c + Gamma x)` and `Sigma = (I - A)^-1 S (I - A)^-T`. Observed covariates are held fixed, as lavaan's `fixed.x`. The result is one multivariate normal per row. This is the estimator lavaan and blavaan use, and it samples a few dozen parameters instead of one factor score per row.
+
+`formulation="conditional"` samples every row's factor scores. It supports what the RAM algebra cannot: missing values, non-Gaussian indicators and nonlinear terms.
+
+Both formulations create the same named parameters. The conditional model is always the generative model behind `do()`, `predictions()`, `sample_prior_predictive()` and `simulate()`. A marginal posterior therefore answers every interventional query without a second code path.
+
+### 3. Factors are sampled at unit variance; the reported scale is derived
+
+A factor's sign is not identified: `(F, loadings)` and `(-F, -loadings)` fit equally well. Fixing the sign during sampling, with a marker loading of 1 and a positive factor SD or with a positive `std_lv` anchor, leaves a second, worse local mode. In that mode the anchor indicator is cut off from its factor, and full-length chains on Holzinger and Swineford (1939) were trapped there.
+
+Following Erosheva and Curtis (2017), every factor is sampled with unit (disturbance) variance and an anchor loading `lambda_marker_{factor}_raw` that may take either sign. A factor's scale `c_f` follows from the anchor: the raw anchor times its own scale, divided by the fixed loading (marker), or only the sign of that product (`std_lv`). The reported parameters (`beta_*`, `sigma_{factor}`, `lambda_marker_{factor}`, `chol_*_corr`, `rescov_load_*`, the factor values) are Deterministics of the raw ones. Both mirror-image solutions report the same values, so convergence is read on the reported parameters. Priors are placed on the raw parameters and carry the `_raw` suffix.
+
+### 4. `~~` is pairwise among indicators and factors
+
+lavaan's `y1 ~~ y5` frees one residual covariance. pathmc gives each pair `(i, j)` a shared standard-normal cause with loadings `rescov_load_a` (positive) and `rescov_load_b`, so `Theta = diag(sigma^2) + sum_p v_p v_p^T`, which is positive definite by construction. Overlapping pairs such as Political Democracy's `y2 ~~ y4 + y6` and `y4 ~~ y8` therefore free only the named covariances. Between observed path variables `~~` keeps its LKJ blocks, which free every covariance in the connected component, so the operator has two meanings and the user guide states both. The two loadings of a pair lie on a ridge that only their product identifies, so results report the covariance and `rescov_corr`.
+
+Covarying exogenous factors form an implicit block, as in lavaan's `auto.cov.lv.x`. The block's correlation comes from an `LKJCholeskyCov` whose SDs are unused and held near 1, because small SDs squeeze the correlation's coordinates into a funnel.
+
+### 5. Outputs are computed from reported parameters in NumPy
+
+`parameter_table()`, `sem_report()`, `fit_measures()`, `implied_moments()`, `total_effects()` and `factor_scores()` rebuild the reported-scale RAM matrices for each draw. They give the same answer for either formulation and are checked against lavaan's published ML output, using the ML optimum as a one-draw posterior. Fit measures are per draw: lavaan's ML chi-square, the posterior predictive p-value, SRMR and the BRMSEA of Hoofs et al. (2018). std.all uses model-implied SDs throughout.
+
+## Consequences
+
+- Users write lavaan models nearly verbatim and get Bayesian fits that can be checked against lavaan.
+- Interventional queries on factors (`do(set={"ind60": 1})`, `ate("dem65", "ind60")`) work under either formulation.
+- Raw-scale priors are less direct to set than priors on marker-scale loadings, which are ratios of raw parameters.
+- Not supported in v1: variance statements (`y1 ~~ y1`), fixed or labeled covariances, `~~` on a unit-variance disturbance, panel models, `scaling=`, latent interactions, `falsify()`, `refute_placebo()`, `sensitivity()` and `counterfactual()`. Each raises an error that names an alternative.
+
+## Extension points
+
+These are designed for but not built:
+
+- **Multi-group models and invariance:** `implied_moments()` in `pathmc/sem.py` broadcasts over a leading group axis, so `group=` would index `mu[g]` and `Sigma[g]`.
+- **Equality constraints:** shared labels across equations map onto index changes in the free-parameter vectors.
+- **Free latent means:** fix marker intercepts at 0 and free the factor means.
+- **Missing data under the marginal likelihood (FIML):** one multivariate normal per missingness pattern.
+- **Other residual parameterisations:** implement them behind the `ResidualStructure` protocol in `pathmc/residuals.py`.
+
+## References
+
+- Erosheva, E. A. and Curtis, S. M. (2017). Dealing with reflection invariance in Bayesian factor analysis. *Psychometrika* 82, 295–307.
+- Hoofs, H., van de Schoot, R., Jansen, N. W. H. and Kant, I. (2018). Evaluating model fit in Bayesian confirmatory factor analysis with large samples: Simulation study introducing the BRMSEA. *Educational and Psychological Measurement* 78, 537–568.
+- Rosseel, Y. (2012). lavaan: An R package for structural equation modeling. *Journal of Statistical Software* 48(2), 1–36.
+- Merkle, E. C. and Rosseel, Y. (2018). blavaan: Bayesian structural equation models via parameter expansion. *Journal of Statistical Software* 85(4), 1–30.
