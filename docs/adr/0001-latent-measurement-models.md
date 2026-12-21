@@ -49,7 +49,8 @@ Covarying exogenous factors form an implicit block, as in lavaan's `auto.cov.lv.
 - Users write lavaan models nearly verbatim and get Bayesian fits that can be checked against lavaan.
 - Interventional queries on factors (`do(set={"ind60": 1})`, `ate("dem65", "ind60")`) work under either formulation.
 - Raw-scale priors are less direct to set than priors on marker-scale loadings, which are ratios of raw parameters.
-- Not supported in v1: variance statements (`y1 ~~ y1`), fixed or labeled covariances, `~~` on a unit-variance disturbance, panel models, `scaling=`, latent interactions, `falsify()`, `refute_placebo()`, `sensitivity()` and `counterfactual()`. Each raises an error that names an alternative.
+- Variance statements that restate a free variance (`y1 ~~ y1`, `F ~~ F` on a factor scaled by a fixed loading) are dropped, as lavaan treats them; `F ~~ F` on a unit-variance factor raises.
+- Not supported in v1: fixed or labeled covariances, `~~` between a measurement-model variable and an observed path variable, `~~` on a unit-variance disturbance, panel models, `scaling=`, latent interactions, `falsify()`, `refute_placebo()`, `sensitivity()` and `counterfactual()`. Each raises an error that names an alternative.
 
 ## Extension points
 
