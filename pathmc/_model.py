@@ -1046,13 +1046,28 @@ class PathModel:
         with sampling_model, _observed_carry(sampling_model, False):
             return pm.sample_prior_predictive(**kwargs)
 
-    def summary(self) -> pd.DataFrame:
+    def summary(self, *, raw: bool = False) -> pd.DataFrame:
         """Return a posterior summary table.
+
+        In a measurement model the sampler draws every factor on a unit
+        scale with a sign-free anchor loading, so the sampled ``*_raw``
+        parameters have two mirror-image modes and look unconverged across
+        chains (see :mod:`pathmc.factor_scale`). By default the table shows
+        only the reported parameters computed from them, which agree across
+        modes, and leaves out the per-row factor values and draws of the
+        conditional formulation. Path models are unaffected.
+
+        Parameters
+        ----------
+        raw : bool, default False
+            Include the sampled ``*_raw`` parameters and, under
+            ``formulation="conditional"``, the per-row factor draws. Use it
+            to inspect sampler behaviour, not to report estimates.
 
         Returns
         -------
         pd.DataFrame
-            ArviZ summary of all model parameters. Columns are
+            ArviZ summary of the model parameters. Columns are
             full-precision floats; apply ``.round()`` downstream as
             needed.
 
@@ -1063,7 +1078,37 @@ class PathModel:
             ``.fit()``.
         """
         idata = self._require_fitted("summary")
-        return az.summary(idata, round_to="none")
+        if not self._graph_info.latent_factors:
+            return az.summary(idata, round_to="none")
+        hidden = set() if raw else self._sampler_scale_variables()
+        shown = [v for v in idata.posterior.data_vars if v not in hidden]
+        # One call per variable: ArviZ stacks every variable over the union
+        # of all their dims, and a conditional fit's per-row variables each
+        # bring an unnamed dim, which overflows NumPy's 32-dimension limit.
+        return pd.concat([
+            az.summary(idata, var_names=[v], round_to="none") for v in shown
+        ])
+
+    def _sampler_scale_variables(self) -> set[str]:
+        """Posterior variables of a measurement model that are not estimates.
+
+        These are the raw parameters behind the reported ones, the
+        Cholesky summaries PyMC adds for raw blocks, and the per-row factor
+        values, disturbances and means of the conditional formulation.
+        """
+        factors = self._graph_info.latent_factors
+        if not factors:
+            return set()
+        gen = self._gen_model
+        hidden = set(factors)
+        hidden |= getattr(gen, "_pathmc_block_joint_rvs", set())
+        hidden |= {f"mu_{v}" for v in self._graph_info.topological_order}
+        layout = getattr(gen, "_pathmc_scale_layout", None)
+        if layout is not None:
+            hidden |= set(layout.reported_names())
+            for block in layout.blocks:
+                hidden |= {f"{block}_raw_corr", f"{block}_raw_stds"}
+        return hidden
 
     def effects_summary(self) -> pd.DataFrame:
         """Return a posterior summary of labeled coefficients and defined parameters.

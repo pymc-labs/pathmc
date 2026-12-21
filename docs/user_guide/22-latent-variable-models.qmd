@@ -110,7 +110,7 @@ m = pathmc.model(
 m.priors()
 ```
 
-The posterior reports the familiar parameters (`beta_x2`, `sigma_visual`, `chol_speed_textual_visual_corr`) as Deterministics. Read convergence diagnostics on those. A raw anchor is bimodal by design, so its r-hat can be large while every reported value has converged.
+The posterior reports the familiar parameters (`beta_x2`, `sigma_visual`, `chol_speed_textual_visual_corr`) as Deterministics. Read convergence diagnostics on those. A raw anchor is bimodal by design, so its r-hat can be large while every reported value has converged. `m.summary()` therefore lists only the reported parameters; `m.summary(raw=True)` adds the sampled `_raw` parameters and, under `formulation="conditional"`, the per-row factor draws.
 
 ## Results
 

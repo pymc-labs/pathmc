@@ -634,6 +634,47 @@ def test_latex_golden(tiny):
     assert report.to_latex(caption="CFA & more", label="tab:cfa") == TINY_LATEX
 
 
+def _summary_variables(summary: pd.DataFrame) -> set[str]:
+    return {str(label).split("[")[0] for label in summary.index}
+
+
+def test_summary_reports_the_reported_scale_only(political):
+    shown = _summary_variables(political.summary())
+    assert not {v for v in shown if v.endswith("_raw")}
+    assert {"beta_y2", "beta_dem65", "sigma_ind60", "rescov_corr"} <= shown
+
+
+def test_summary_raw_view_keeps_the_sampled_parameters(political):
+    shown = _summary_variables(political.summary(raw=True))
+    assert {"beta_y2_raw", "lambda_marker_dem60_raw", "beta_y2"} <= shown
+
+
+CONDITIONAL = """
+F1 =~ y1 + y2 + y3
+F2 =~ y4 + y5 + y6
+F3 =~ y7 + y8 + y9
+F3 ~ F1
+"""
+
+
+def test_conditional_summary_drops_per_row_draws():
+    m = _model(CONDITIONAL, formulation="conditional")
+    pmodel = m._pymc_model
+    post = _posterior(pmodel, [_random_raw(pmodel, seed) for seed in range(2)])
+    m._idata = xr.DataTree.from_dict({"posterior": post})
+    per_row = {"F1", "F2", "F3", "F1_F2_joint", "F3_z"}
+    per_row |= {f"mu_{v}" for v in ("F3", *COLUMNS[:9])}
+
+    shown = _summary_variables(m.summary())
+    assert not shown & per_row
+    assert not {v for v in shown if "_raw" in v}
+    assert {"chol_F1_F2_corr", "sigma_F3", "beta_F3", "beta_y2"} <= shown
+
+    raw = _summary_variables(m.summary(raw=True))
+    assert per_row & set(post.data_vars) <= raw
+    assert "chol_F1_F2_raw" in raw
+
+
 def test_outputs_require_a_measurement_model():
     rng = np.random.default_rng(0)
     df = pd.DataFrame(rng.normal(size=(20, 2)), columns=["x", "y"])
