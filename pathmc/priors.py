@@ -21,6 +21,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
+import numpy as np
 from pymc_extras.prior import Prior
 
 from pathmc.parse import Spec, TransformCall
@@ -174,6 +175,9 @@ def default_priors(
                         term.basis.variable,
                     )
 
+    if spec.measurements:
+        _add_measurement_priors(spec, priors, data)
+
     # --- by_var structured pooling ---
     for name, entry in by_var_entries.items():
         if entry["kind"] == "coefficient":
@@ -192,6 +196,85 @@ def default_priors(
             priors[name] = per_cell
 
     return priors
+
+
+def _column_sd(data: Any | None, column: str) -> float:
+    """Sample SD of an observed column, or 1.0 without data."""
+    if data is None or column not in getattr(data, "columns", ()):
+        return 1.0
+    values = np.asarray(data[column].to_numpy(), dtype=float)
+    values = values[np.isfinite(values)]
+    sd = float(np.std(values, ddof=1)) if values.size > 1 else 0.0
+    return sd if sd > 0 else 1.0
+
+
+def _add_measurement_priors(spec: Spec, priors: PriorConfig, data: Any | None) -> None:
+    """Add factor and residual-pair priors on each indicator's own scale.
+
+    Residual and factor scales follow the observed SDs so indicators
+    measured in different units get comparable prior support. A factor's
+    scale follows its marker indicator. Factors whose variance is fixed at 1
+    have no ``sigma_{factor}``.
+    """
+    from pathmc.graph import build_graph
+    from pathmc.measurement import (
+        measurement_info,
+        sem_variables,
+        sign_anchors,
+        unit_variance_factors,
+    )
+
+    info = measurement_info(spec)
+    factors = set(info.latent_factors)
+    unit = unit_variance_factors(spec)
+    observed = sem_variables(spec) - factors
+    for var in observed:
+        key = f"sigma_{var}"
+        if key in priors:
+            priors[key] = Prior("HalfNormal", sigma=_column_sd(data, var))
+
+    def _marker(factor: str) -> str | None:
+        for reg in spec.regressions:
+            for term in reg.terms:
+                if term.variable == factor and term.fixed_value is not None:
+                    if reg.lhs in info.indicators[factor]:
+                        return reg.lhs
+        return None
+
+    def _factor_sd(factor: str) -> float:
+        marker = _marker(factor)
+        if marker is None:
+            return 1.0
+        if marker in factors:
+            return _factor_sd(marker)
+        return _column_sd(data, marker)
+
+    for factor in info.latent_factors:
+        key = f"sigma_{factor}"
+        if factor in unit:
+            priors.pop(key, None)
+        else:
+            priors[key] = Prior("HalfNormal", sigma=_factor_sd(factor))
+    for anchor, signed in sign_anchors(spec).items():
+        for factor in signed:
+            priors[f"lambda_marker_{factor}"] = Prior(
+                "HalfNormal",
+                sigma=_factor_sd(anchor)
+                if anchor in factors
+                else _column_sd(data, anchor),
+            )
+
+    def _sd(var: str) -> float:
+        return _factor_sd(var) if var in factors else _column_sd(data, var)
+
+    graph = build_graph(spec)
+    if graph.residual_pairs:
+        scales = [float(np.sqrt(_sd(a) * _sd(b))) for a, b in graph.residual_pairs]
+        sigma: Any = scales[0] if len(set(scales)) == 1 else np.asarray(scales)
+        priors["rescov_load_a"] = Prior("HalfNormal", sigma=sigma, dims="rescov_pairs")
+        priors["rescov_load_b"] = Prior(
+            "Normal", mu=0, sigma=sigma, dims="rescov_pairs"
+        )
 
 
 def merge_priors(

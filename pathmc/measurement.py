@@ -32,7 +32,7 @@ Conventions follow lavaan's ``sem()``/``cfa()`` defaults:
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
-from pathmc.parse import Regression, ResidualCov, Spec, Term
+from pathmc.parse import Measurement, Regression, ResidualCov, Spec, Term
 
 __all__: list[str] = []
 
@@ -194,7 +194,31 @@ def expand_measurements(spec: Spec, identification: str = "marker") -> Spec:
         for rc in spec.residual_covs
         if not (rc.var1 == rc.var2 and rc.var1 in sem_vars)
     ]
-    return replace(spec, regressions=regressions, residual_covs=residual_covs)
+    # Record the resolved scale on the =~ nodes, so expanding again (with any
+    # identification) and measurement_info() see the same markers.
+    measurements = [
+        Measurement(
+            factor=m.factor,
+            indicators=[
+                replace(t, fixed_value=1.0)
+                if t.variable == info.markers[m.factor] and t.fixed_value is None
+                else t
+                for t in m.indicators
+            ],
+            free=frozenset(
+                t.variable
+                for t in m.indicators
+                if t.variable != info.markers[m.factor] and t.fixed_value is None
+            ),
+        )
+        for m in spec.measurements
+    ]
+    return replace(
+        spec,
+        regressions=regressions,
+        residual_covs=residual_covs,
+        measurements=measurements,
+    )
 
 
 def endogenous_factors(spec: Spec) -> set[str]:
@@ -292,3 +316,71 @@ def identification_warnings(spec: Spec, identification: str = "marker") -> list[
             "indicators."
         )
     return messages
+
+
+def sem_variables(spec: Spec) -> set[str]:
+    """Factors and their observed indicators: the measurement-model variables."""
+    if not spec.measurements:
+        return set()
+    factors = {m.factor for m in spec.measurements}
+    indicators = {t.variable for m in spec.measurements for t in m.indicators}
+    return factors | indicators
+
+
+def path_residual_covs(spec: Spec) -> list[ResidualCov]:
+    """``~~`` statements among observed path variables only.
+
+    Covariances that touch a factor or an indicator are pairwise
+    measurement-model covariances, not LKJ blocks; see
+    :attr:`pathmc.graph.GraphInfo.residual_pairs`.
+    """
+    sem_vars = sem_variables(spec)
+    if not sem_vars:
+        return list(spec.residual_covs)
+    return [
+        rc
+        for rc in spec.residual_covs
+        if rc.var1 not in sem_vars and rc.var2 not in sem_vars
+    ]
+
+
+def unit_variance_factors(spec: Spec) -> set[str]:
+    """Factors with no fixed loading, whose (disturbance) variance is fixed at 1.
+
+    Read from an expanded spec, where a marker loading is a fixed term. This
+    covers every factor under ``identification="std_lv"`` and a factor whose
+    loadings were all freed with ``NA*`` under marker identification.
+    """
+    indicators = {
+        m.factor: {t.variable for t in m.indicators} for m in spec.measurements
+    }
+    scaled = {
+        term.variable
+        for reg in spec.regressions
+        for term in reg.terms
+        if term.variable in indicators
+        and reg.lhs in indicators[term.variable]
+        and term.fixed_value is not None
+    }
+    return set(indicators) - scaled
+
+
+def sign_anchors(spec: Spec) -> dict[str, set[str]]:
+    """Indicators whose loading carries the sign of a unit-variance factor.
+
+    With the factor variance fixed at 1, ``(F, loadings)`` and
+    ``(-F, -loadings)`` fit equally well. The first indicator's loading is
+    kept positive (``lambda_marker_{factor}``) so the posterior has one
+    mode. Read from an expanded spec.
+
+    Returns
+    -------
+    dict[str, set[str]]
+        Anchor indicator to the factors it signs.
+    """
+    unit = unit_variance_factors(spec)
+    anchors: dict[str, set[str]] = {}
+    for m in spec.measurements:
+        if m.factor in unit:
+            anchors.setdefault(m.indicators[0].variable, set()).add(m.factor)
+    return anchors

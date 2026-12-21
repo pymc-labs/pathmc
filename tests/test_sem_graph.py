@@ -18,8 +18,6 @@ Data-free: no PyMC model is compiled.
 
 from __future__ import annotations
 
-import numpy as np
-import pandas as pd
 import pytest
 
 import pathmc
@@ -91,6 +89,15 @@ class TestExpansion:
     def test_idempotent(self):
         once = expand_measurements(parse_spec(POLITICAL_DEMOCRACY))
         assert expand_measurements(once) == once
+
+    @pytest.mark.parametrize(
+        ("first", "again"), [("std_lv", "marker"), ("marker", "std_lv")]
+    )
+    def test_reexpansion_keeps_the_resolved_scale(self, first, again):
+        once = expand_measurements(parse_spec(HOLZINGER), first)
+        assert expand_measurements(once, again) == once
+        markers = measurement_info(once, again).markers
+        assert markers == measurement_info(parse_spec(HOLZINGER), first).markers
 
     def test_duplicate_loading_rejected(self):
         with pytest.raises(ValueError, match="declared twice"):
@@ -170,11 +177,6 @@ class TestDataFreeModel:
     def test_unknown_identification_rejected(self):
         with pytest.raises(ValueError, match="std_lv"):
             pathmc.model("Y ~ X", identification="bogus")
-
-    def test_data_not_yet_supported(self):
-        df = pd.DataFrame(np.zeros((5, 3)), columns=["y1", "y2", "y3"])
-        with pytest.raises(NotImplementedError, match="without data="):
-            pathmc.model("F =~ y1 + y2 + y3", data=df)
 
     @pytest.mark.parametrize("kwarg", ["panel", "pooling", "scaling"])
     def test_unsupported_options_rejected(self, kwarg):

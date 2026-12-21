@@ -95,7 +95,7 @@ from pathmc.panel import (
 )
 from pathmc._warnings import _user_stacklevel
 from pathmc.measurement import (
-    IDENTIFICATIONS,
+    _check_identification,
     endogenous_factors,
     expand_measurements,
     identification_warnings,
@@ -662,10 +662,8 @@ class PathModel:
             replay_states=self._frozen_basis_states,
         )
 
-        block_vars = (
-            set().union(*self._graph_info.residual_blocks)
-            if self._graph_info.residual_blocks
-            else set()
+        block_vars = set().union(
+            *self._graph_info.residual_blocks, *self._graph_info.pair_blocks
         )
 
         scan_info = getattr(self._gen_model, "_pathmc_panel_scan", None)
@@ -1885,8 +1883,11 @@ class PathModel:
         """
         assert self._gen_model is not None
         assert self._data is not None
+        observed_pairs = any(
+            block - self._latent for block in self._graph_info.pair_blocks
+        )
         if (
-            not self._graph_info.residual_blocks
+            not (self._graph_info.residual_blocks or observed_pairs)
             or getattr(self._gen_model, "_pathmc_panel_scan", None) is not None
         ):
             return self._gen_model
@@ -3361,7 +3362,6 @@ def _prepare_measurement_model(
     spec: Spec,
     families: dict[str, str] | None,
     *,
-    data: IntoFrame | None,
     panel: dict[str, str] | None,
     pooling: str | dict | None,
     scaling: Scaling | ScalingFactors | None,
@@ -3379,13 +3379,6 @@ def _prepare_measurement_model(
                 f"{name}= is not supported with measurement models (=~) yet. "
                 f"Remove {name}=, or fit the structural part without '=~'."
             )
-    if data is not None:
-        raise NotImplementedError(
-            "Fitting measurement models (=~) is not available yet; this "
-            "version supports data-free exploration. Call "
-            "pathmc.model(spec) without data= to inspect the graph, "
-            "equations and identification."
-        )
     for message in identification_warnings(spec, identification):
         warnings.warn(message, UserWarning, stacklevel=_user_stacklevel())
     merged = dict(families or {})
@@ -3537,17 +3530,11 @@ def model(
     spec = parse_spec(spec_string)
     _reject_within_block_directed_edges(spec, caller="model")
     latent_set = set(latent) if latent is not None else set()
-    if identification not in IDENTIFICATIONS:
-        raise ValueError(
-            f"Unknown identification '{identification}'. Use 'marker' (fix "
-            "the first loading of each factor at 1) or 'std_lv' (fix factor "
-            "variances at 1)."
-        )
+    _check_identification(identification)
     if spec.measurements:
         spec, families = _prepare_measurement_model(
             spec,
             families,
-            data=data,
             panel=panel,
             pooling=pooling,
             scaling=scaling,
@@ -3780,6 +3767,8 @@ def simulate(
     pooling: str | dict | None = None,
     scaling: Scaling | ScalingFactors | None = None,
     random_seed: int | np.random.Generator | None = None,
+    *,
+    identification: str = "marker",
 ) -> IntoFrameT:
     """Simulate data from a pathmc model with known parameter values.
 
@@ -3920,6 +3909,16 @@ def simulate(
     ['X', 'Y']
     """
     spec = parse_spec(spec_string)
+    _check_identification(identification)
+    if spec.measurements:
+        spec, families = _prepare_measurement_model(
+            spec,
+            families,
+            panel=panel,
+            pooling=pooling,
+            scaling=scaling,
+            identification=identification,
+        )
     latent_set = set(latent) if latent else set()
     endogenous_lhs = [reg.lhs for reg in spec.regressions]
     endo_set = set(endogenous_lhs)
@@ -3930,7 +3929,8 @@ def simulate(
     from pathmc.categorical import fit_categorical_terms
 
     categorical_vars = fit_categorical_terms(spec, nw_data)
-    graph_info = build_graph(spec, latent=latent_set)
+    graph_info = build_graph(spec, latent=latent_set, identification=identification)
+    latent_set |= graph_info.latent_factors
 
     panel_info: PanelInfo | None = None
     if panel is not None:
@@ -4192,8 +4192,18 @@ def simulate(
         if v in latent_set and v not in endo_rv_names and f"mu_{v}" in det_names
     ]
 
+    # Exogenous factors are drawn too, so simulate-and-recover can compare
+    # factor scores with the truth.
+    exogenous_factors = [
+        v
+        for v in graph_info.topological_order
+        if v in graph_info.latent_factors and v in graph_info.exogenous
+    ]
+    latent_det_vars += exogenous_factors
     vars_to_draw = [fixed_model[var] for var in endo_order]
-    latent_det_tensors = [fixed_model[f"mu_{v}"] for v in latent_det_vars]
+    latent_det_tensors = [
+        fixed_model[v if v in exogenous_factors else f"mu_{v}"] for v in latent_det_vars
+    ]
 
     all_to_draw = vars_to_draw + latent_det_tensors
     drawn = pm.draw(all_to_draw, random_seed=random_seed)
@@ -4227,6 +4237,8 @@ def simulate_params_template(
     families: dict[str, str] | None = None,
     latent: list[str] | set[str] | None = None,
     scaling: Scaling | ScalingFactors | None = None,
+    *,
+    identification: str = "marker",
 ) -> dict[str, Any]:
     """List every parameter ``simulate()`` requires for a specification.
 
@@ -4321,6 +4333,16 @@ def simulate_params_template(
     {'kind': 'vector', 'shape': (3,), 'dtype': 'float64'}
     """
     spec = parse_spec(spec_string)
+    _check_identification(identification)
+    if spec.measurements:
+        spec, families = _prepare_measurement_model(
+            spec,
+            families,
+            panel=panel,
+            pooling=pooling,
+            scaling=scaling,
+            identification=identification,
+        )
     _reject_within_block_directed_edges(spec, caller="simulate_params_template")
     validate_scaling_config(scaling)
     latent_set = set(latent) if latent else set()
@@ -4329,7 +4351,8 @@ def simulate_params_template(
     from pathmc.categorical import fit_categorical_terms
 
     fit_categorical_terms(spec, nw_data)
-    graph_info = build_graph(spec, latent=latent_set)
+    graph_info = build_graph(spec, latent=latent_set, identification=identification)
+    latent_set |= graph_info.latent_factors
 
     has_lag_terms = any(
         term.lag_of is not None for reg in spec.regressions for term in reg.terms

@@ -84,6 +84,18 @@ class GraphInfo:
     measurement: MeasurementInfo | None = None
     _dag: nx.DiGraph = field(repr=False, default_factory=nx.DiGraph)
 
+    @property
+    def pair_blocks(self) -> list[set[str]]:
+        """Connected components of :attr:`residual_pairs`.
+
+        Each component is one joint residual distribution. Only the named
+        pairs inside it covary; the component exists so the compiler can
+        emit one multivariate likelihood per group of linked variables.
+        """
+        ug = nx.Graph()
+        ug.add_edges_from(self.residual_pairs)
+        return [set(c) for c in nx.connected_components(ug)]
+
     def is_measurement_edge(self, source: str, target: str) -> bool:
         """Return True if *source* is a factor measured by *target*."""
         return bool(self._dag.get_edge_data(source, target, {}).get("measurement"))
