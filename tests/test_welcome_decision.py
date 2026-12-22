@@ -427,7 +427,20 @@ def test_workflow_posts_only_one_welcome_across_replay(
     assert result.returncode == 0, result.stderr
 
 
-def test_embedded_copy_rejects_the_reported_history(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("actor", "number", "earlier"),
+    [
+        ("leninworld", 709, {"number": 554, "pull_request": True}),
+        (
+            "NathanielF",
+            775,
+            {"number": 774, "state": "closed", "pull_request": {"merged_at": None}},
+        ),
+    ],
+)
+def test_embedded_copy_rejects_the_reported_history(
+    tmp_path: Path, actor: str, number: int, earlier: dict[str, object]
+) -> None:
     embedded = _literal_block(_workflow_text(), "WELCOME_DECISION_PY")
     helper = tmp_path / "welcome_decision.py"
     helper.write_text(embedded, encoding="utf-8")
@@ -435,9 +448,9 @@ def test_embedded_copy_rejects_the_reported_history(tmp_path: Path) -> None:
     payload.write_text(
         json.dumps({
             "event": "pull_request_target",
-            "actor": "leninworld",
-            "number": 709,
-            "authored": [{"number": 554, "pull_request": True}],
+            "actor": actor,
+            "number": number,
+            "authored": [earlier],
             "pr_message": PR_TEMPLATE,
             "issue_message": ISSUE_TEMPLATE,
         }),
