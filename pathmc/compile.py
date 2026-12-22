@@ -943,6 +943,8 @@ def compile_to_pymc(
                     ).create_variable(beta_name)
 
         endogenous_rvs: dict[str, Any] = {}
+        observed_latent_predictors: dict[str, Any] = {}
+        pymc_model._pathmc_observed_latent_predictors = observed_latent_predictors
         # Noise-free structural means on the response scale. Block members resolve
         # endogenous parents from here so a later member cannot fall back to a raw
         # data column, and a discrete parent is not left on the link scale.
@@ -1029,9 +1031,10 @@ def compile_to_pymc(
             )
             mu_gen = build_mu(mu_specs[var], resolver_gen, beta, pt.zeros(len(data)))
 
-            if (not generative) and _references_block_members(
+            observed_block_parents = not generative and _references_block_members(
                 mu_specs[var], block_vars
-            ):
+            )
+            if observed_block_parents:
                 resolver_est = _make_cross_sectional_resolver(
                     data,
                     data_vars,
@@ -1090,6 +1093,14 @@ def compile_to_pymc(
                 )
             else:
                 structural_means[var] = mu_det
+
+            if var in latent and family != "latent_normal":
+                if observed_block_parents:
+                    # Descendants read this measured-block expression. Keep its
+                    # identity for interventions without claiming a PyMC name.
+                    observed_latent_predictors[var] = mu_est
+                else:
+                    mu_est = mu_det
 
             rv = _emit_free_rv(var, mu_est, family, latent, sparse_data, priors)
             if family in ("bernoulli", "poisson", "negbinomial"):
