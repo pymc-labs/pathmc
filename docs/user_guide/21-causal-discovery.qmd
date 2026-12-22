@@ -77,7 +77,9 @@ The fitted model exposes its result several ways:
 ### Encoding background knowledge
 
 You will almost always know something the data cannot tell you — that an edge is impossible (reverse causation, temporal order) or that one is certain.
-`forbidden_edges` removes a pair from consideration entirely (in both directions), and `required_edges` forces a directed edge to appear.
+`forbidden_edges` excludes a pair from the learned graph in both directions. The algorithm still runs conditional-independence tests on that pair to look for a separating set, which it uses to orient unshielded colliders. `required_edges` fixes the direction of a specified edge and restricts the candidate DAGs to those that respect it.
+
+If the learned orientations cannot extend to a DAG, `fit()` raises a `ValueError`. Review the background constraints or try different conditional-independence settings, such as `bf_thresh` or `max_conditioning_set_size`.
 
 ```python
 model = TBFPC(

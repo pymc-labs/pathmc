@@ -13,7 +13,9 @@
 #   limitations under the License.
 """Tests for pathmc.discovery (TBFPC causal-discovery front end)."""
 
+import itertools
 import warnings
+from types import SimpleNamespace
 
 import networkx as nx
 import numpy as np
@@ -786,3 +788,94 @@ def test_forbidden_nonedge_on_a_collider_still_orients_inward():
         r["independent"] and r["conditioning_set"] == [] and not r.get("forced")
         for r in tested
     )
+
+
+def test_fit_rejects_inconsistent_conservative_orientations():
+    rng = np.random.default_rng(1)
+    y = rng.normal(size=8000)
+    b = 1.6 * y + rng.normal(size=len(y))
+    c = 1.98 * y + rng.normal(size=len(y))
+    d = 1.5 * b + 1.9 * c + rng.normal(size=len(y))
+    a = 1.035 * d + rng.normal(size=len(y))
+    df = _strong_linear_df({"Y": y, "B": b, "C": c, "D": d, "A": a})
+    model = _make(
+        target="Y", target_edge_rule="conservative", required_edges=[("Y", "B")]
+    )
+    model.fit(df, drivers=["B"])
+    previous_graph = model.to_digraph()
+
+    # Retaining conservative target adjacencies can make the collider
+    # evidence incompatible with the true required edge Y -> B.
+    with pytest.raises(ValueError, match="no consistent DAG extension"):
+        model.fit(df, drivers=DRIVERS)
+
+    assert model.to_digraph() == previous_graph
+    assert model.get_directed_edges() == [("Y", "B")]
+    assert len(model.get_all_cdags_from_cpdag()) == 1
+
+
+def test_fit_rejects_chordless_cycle_without_colliders(monkeypatch):
+    # Simulate CI results that leave A -- B -- C -- Y -- A with no identified
+    # collider. Every acyclic orientation would introduce one.
+    separators = {
+        frozenset(("A", "C")): {"B", "Y"},
+        frozenset(("B", "Y")): {"A", "C"},
+    }
+
+    def independent(df, x, y, cond):
+        return set(cond) == separators.get(frozenset((x, y)))
+
+    model = _make(target="Y")
+    monkeypatch.setattr(model, "_tested_independent", independent)
+    with pytest.raises(ValueError, match="no consistent DAG extension"):
+        model.fit(pd.DataFrame(), drivers=["A", "B", "C"])
+
+    assert model.get_directed_edges() == []
+    assert model.get_undirected_edges() == []
+
+
+@pytest.mark.parametrize(
+    "required",
+    [[("Y", "A"), ("A", "Y")], [("Y", "A"), ("A", "B"), ("B", "Y")]],
+)
+def test_required_cycle_raises_before_ci_tests(required):
+    model = _make(target="Y", required_edges=required)
+    with pytest.raises(ValueError, match="required_edges contains a directed cycle"):
+        model.fit(pd.DataFrame(), drivers=["A", "B"])
+
+
+def test_meek_closure_with_required_edge_orients_the_compelled_edge():
+    rng = np.random.default_rng(1)
+    a = rng.normal(size=8000)
+    c = 1.4 * a + rng.normal(size=len(a))
+    y = 0.8 * a + 1.3 * c + rng.normal(size=len(a))
+    b = 0.65 * c + 0.9 * y + rng.normal(size=len(a))
+    df = _strong_linear_df({"A": a, "C": c, "Y": y, "B": b})
+
+    # A -> Y -> B and C -- A, with A and B nonadjacent. If B -> C, then
+    # avoiding a new collider would require C -> A, closing the cycle.
+    model = _make(target="Y", required_edges=[("A", "Y")]).fit(
+        df, drivers=["A", "B", "C"]
+    )
+    assert model.get_directed_edges() == [("A", "Y"), ("C", "B"), ("Y", "B")]
+    assert model.get_undirected_edges() == [("A", "C"), ("C", "Y")]
+    assert len(model.get_all_cdags_from_cpdag()) == 3
+
+
+@pytest.mark.parametrize("phase", ["_test_target_edges", "_test_driver_skeleton"])
+def test_first_ci_separator_stops_generating_conditioning_sets(monkeypatch, phase):
+    drivers = ["A", "B", "C", "D"]
+
+    def guarded_combinations(items, size):
+        if items is not drivers and size:
+            pytest.fail("Generated a nonempty conditioning set after separation")
+        return itertools.combinations(items, size)
+
+    monkeypatch.setattr(
+        pathmc.discovery, "it", SimpleNamespace(combinations=guarded_combinations)
+    )
+    model = _make(target="Y")
+    monkeypatch.setattr(model, "_tested_independent", lambda *args: True)
+    getattr(model, phase)(pd.DataFrame(), drivers)
+    assert model.sep_sets
+    assert not any(model.sep_sets.values())
