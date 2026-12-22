@@ -164,6 +164,19 @@ def test_welcome_counts_only_earlier_items_of_the_same_type(
         }
 
 
+def test_earlier_closed_unmerged_pr_prevents_welcome(run_welcome) -> None:
+    result = run_welcome(
+        "pull_request_target",
+        author="NathanielF",
+        number=775,
+        historyPages=[
+            [{"number": 775, "pull_request": {}}],
+            [{"number": 774, "state": "closed", "pull_request": {"merged_at": None}}],
+        ],
+    )
+    assert result == {"posts": [], "calls": ["history"], "errors": []}
+
+
 @pytest.mark.parametrize(
     ("event", "scenario", "calls", "message"),
     [
