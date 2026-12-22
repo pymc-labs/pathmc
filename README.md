@@ -11,7 +11,7 @@
 [![CI](https://github.com/pymc-labs/pathmc/actions/workflows/ci.yml/badge.svg)](https://github.com/pymc-labs/pathmc/actions/workflows/ci.yml)
 [![Docs](https://github.com/pymc-labs/pathmc/actions/workflows/docs.yml/badge.svg)](https://pathmc.pymc-labs.com/)
 [![License: Apache 2.0](https://img.shields.io/badge/license-Apache_2.0-blue.svg)](https://github.com/pymc-labs/pathmc/blob/main/LICENSE)
-[![Python](https://img.shields.io/badge/python-3.12%20%7C%203.13-blue.svg)](https://www.python.org)
+[![Python](https://img.shields.io/badge/python-3.12%20%7C%203.13%20%7C%203.14-blue.svg)](https://www.python.org)
 [![Ruff](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/astral-sh/ruff/main/assets/badge/v2.json)](https://github.com/astral-sh/ruff)
 [![pre-commit](https://img.shields.io/badge/pre--commit-enabled-brightgreen?logo=pre-commit&logoColor=white)](https://github.com/pre-commit/pre-commit)
 
@@ -31,7 +31,7 @@ pathmc is a good fit when you want the interpretability of path / structural equ
 pip install pathmc
 ```
 
-pathmc requires Python ≥ 3.12 and PyMC ≥ 6.0.
+pathmc requires Python ≥ 3.12 (3.12, 3.13, and 3.14) and PyMC ≥ 6.0.
 
 ## Quickstart
 
@@ -72,6 +72,10 @@ adj.ate(values=(0, 1))
 
 The DSL mirrors lavaan: `~` defines a regression of an outcome on its parents, `label*var` attaches a name to a coefficient, and `:=` defines derived quantities (such as an indirect/mediated effect) that are tracked with full posterior uncertainty.
 
+## Overview talk
+
+[![An overview of pathmc: Bayesian structural causal modeling in PyMC](https://img.youtube.com/vi/gvhBqd9Myi8/maxresdefault.jpg)](https://www.youtube.com/watch?v=gvhBqd9Myi8)
+
 ## Capabilities
 
 *For concepts, tutorials, and the full API reference, see the documentation at [pathmc.pymc-labs.com](https://pathmc.pymc-labs.com/).*
@@ -94,6 +98,16 @@ The DSL mirrors lavaan: `~` defines a regression of an outcome on its parents, `
 ## Documentation
 
 Documentation, concepts, and worked examples are available at [pathmc.pymc-labs.com](https://pathmc.pymc-labs.com/). The user guide covers the Bayesian workflow, model specification, transforms, identification, estimation approaches (structural vs regression adjustment), predictions/comparisons/slopes, standardized effects, and panel data, alongside runnable examples from foundations through applied models and the interpret gallery.
+
+## Agent skill
+
+pathmc ships an [Agent Skills](https://agentskills.io) skill that teaches AI coding agents how to use the library. Install it into Claude Code, Codex, Cursor or another agent with the [skills CLI](https://github.com/vercel-labs/skills):
+
+```bash
+npx skills add pymc-labs/pathmc --skill pathmc
+```
+
+The skill also ships in the wheel at `pathmc/skills/pathmc/SKILL.md`, so `great-docs skill install pathmc` installs the copy that matches your installed pathmc version.
 
 ## Contributing
 

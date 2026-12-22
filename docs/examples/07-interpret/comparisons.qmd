@@ -255,7 +255,7 @@ for model, color, label in [
             average_by="all",
         )
     else:
-        result = model.comparisons(comparison="diff", average_by="all")
+        result = adj.comparisons(comparison="diff", average_by="all")
     draws = result.draws()
     lo, hi = result.hdi(prob=0.94)
     ax.errorbar(

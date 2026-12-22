@@ -27,56 +27,37 @@ Usage questions can also start as issues while the project is young; if GitHub D
 
 Pull requests with agent-generated code are welcome, but contributors are responsible for understanding, testing, and maintaining the code they submit. See [AGENTS.md](https://github.com/pymc-labs/pathmc/blob/main/AGENTS.md) for repository-specific guidance used by maintainers and coding agents.
 
-The repository ships six Agent Skills under `.agents/skills/`: five [Great Docs Agent Skills](https://posit-dev.github.io/great-docs/) (`great-docs`, `configure-site`, `write-user-guide`, `revise-docstrings`, `author-skills`) plus a repo-local `fix-bug` skill for autonomous bug-fix workflows. The Great Docs skills are checked in and pinned via `skills-lock.json`; you do not need to install anything to use them. To refresh those five against the latest upstream skills, run `npx skills add https://posit-dev.github.io/great-docs/` from the repo root and commit the result — this updates the lockfile-managed skills and is not expected to add or remove `fix-bug`, which is hand-written and maintained in-repo. The Great Docs wheel does not bundle these repository-specific companion skills, so use the skills CLI for the Great Docs refresh.
+The repository ships five [Great Docs Agent Skills](https://posit-dev.github.io/great-docs/) under `.agents/skills/`: `great-docs`, `configure-site`, `write-user-guide`, `revise-docstrings`, and `author-skills`. They are checked in and pinned via `skills-lock.json`; you do not need to install anything to use them. To refresh them against the latest upstream skills, run `npx skills add https://posit-dev.github.io/great-docs/` from the repo root and commit the result. The Great Docs wheel does not bundle these repository-specific companion skills, so use the skills CLI for the refresh.
 
-pathmc itself ships a curated agent skill at `pathmc/skills/pathmc/SKILL.md`, bundled inside the wheel. Users (not contributors — agents working in this repo see the source file directly) can install it into their own projects with `great-docs skill install pathmc` and keep it fresh with `great-docs skill check --update`, which compares the installed copy's content hash against the installed pathmc package. The same file is also published on the docs site via the `skill` section of `great-docs.yml`.
-
-### AI code attribution with git-ai
-
-We want an honest, measurable picture of how much of pathmc is written by coding agents and how that changes over time. [git-ai](https://usegitai.com/docs/get-started) is an open-source git extension that records this at the line level: supported agents report exactly which lines they wrote as they write them, and on commit the attribution is stored in git notes under `refs/notes/ai`. Because the agents self-report, this is more reliable than trying to guess after the fact, and the data stays local to this repository — there is no account, no hosted service, and no cost.
-
-**Installing git-ai is optional.** It is not a project dependency, it is not part of the test or lint gates, and it will never block a pull request. If you do not install it, your commits simply carry no attribution notes and everything else works exactly as before. Nobody is being asked to install tooling as a condition of contributing. The attribution job is never a required check, and on pull requests from forks it is marked `continue-on-error`, so it cannot turn an outside contributor's pull request red even when it fails outright. On branches pushed directly to this repository it is deliberately allowed to fail visibly, so that maintainers notice when attribution stops being recorded.
-
-If you do want to opt in, install it once per machine (not per repository):
-
-```bash
-curl -fsSL https://usegitai.com/install.sh | bash
-```
-
-The install is machine-wide rather than per-repository, and it is worth knowing what it touches before you run it: the binary lands in `~/.git-ai/` (symlinked into `~/.local/bin`), `PATH` lines are appended to your shell rc files, `trace2.eventTarget` is set in your global git config so a small background daemon can observe commits, and hooks are installed for whichever supported agents and IDEs it detects (including a VS Code/Cursor extension). Restart any running agent sessions or IDEs afterwards so the hooks are picked up. Nothing else needs configuring, and `git-ai uninstall-hooks` reverses the hook side of it.
-
-**Core devs: check your allow-list.** If you scoped `allow_repositories` to a single repository during the `pymc-marketing` pilot, pathmc will be silently ignored until you add it. This is the most likely reason for a maintainer's attribution to go missing. Widen the glob to cover the org, or add the current repository's remotes directly:
-
-```bash
-git-ai config allow_repositories                                    # inspect the current list
-git-ai config --add allow_repositories 'https://github.com/pymc-labs/*'
-git-ai config --add allow_repositories .                            # or add this repo's remotes
-```
-
-Patterns are matched against the repository's remote URLs, and SSH and HTTPS forms are normalised, so `https://github.com/pymc-labs/*` also matches `git@github.com:pymc-labs/pathmc.git`. A repository is allowed if *any* of its remotes matches, so a fork clone that keeps an `upstream` remote pointing at `pymc-labs/pathmc` is covered by the org glob. Note the trade-off between the two commands above: the org glob also enrols every other pymc-labs repository you clone, now and in future, whereas `.` enrols only this one. Prefer `.` if you would rather opt in repository by repository.
-
-**Privacy.** Attribution notes record the agent name, model, session identifiers, token counts, and which lines were AI-written versus human-overridden. Prompt session contents are scanned, redacted, and stored outside git rather than in the notes. Two points on timing are worth being explicit about, because they are easy to miss: notes are synced to the remote by git-ai's own push hook, so they become public **the moment you push a branch**, not when your work is merged — and they stay published even if the pull request is later closed unmerged. Know what is recorded, and when, before you opt in.
-
-Notes do not arrive with a default clone. Fetch them explicitly from whichever remote points at `pymc-labs/pathmc` — that is `origin` if you cloned this repository directly, or `upstream` if you followed the fork workflow in [Local development steps](#local-development-steps):
-
-```bash
-git fetch origin 'refs/notes/*:refs/notes/*'     # direct clone
-git fetch upstream 'refs/notes/*:refs/notes/*'   # fork workflow
-git log --show-notes=ai
-git-ai stats <start>..<end>
-```
-
-A `.github/workflows/git-ai.yml` job keeps attribution intact across the rewrites GitHub performs server-side. It runs on every push to an open pull request and again when one is closed, but it only does work in the cases that would otherwise lose data — principally squash and rebase merges, which collapse or replace the commits the notes were attached to. Ordinary merge commits already preserve attribution and are skipped.
-
-A weekly `.github/workflows/git-ai-sweep.yml` job is the backstop. It replays the same consolidation over pull requests merged in the last two weeks and fills in any that are still missing a note: runs that failed or were dropped from the queue, and pull requests from forks (see below). Maintainers can also run it by hand from the Actions tab, with `since` set to a date or to `all` to backfill the full history.
-
-Attribution tracks adoption, so read the numbers with that in mind: while only some contributors have git-ai installed, the notes undercount AI authorship and overcount human authorship. See the [git-ai docs](https://usegitai.com/docs/get-started) for anything beyond the above.
-
-If you contribute from a fork: GitHub gives `pull_request` events from forks a read-only token, so the merge-time job can fetch your fork's notes but cannot push the consolidated result back. The weekly sweep runs with the repository's own token and records it instead, so attribution for a fork pull request can take up to a week to appear. Only notes you have pushed to your fork can be picked up. Nothing about this blocks or slows the pull request.
+pathmc itself ships a curated agent skill at `pathmc/skills/pathmc/SKILL.md`, bundled inside the wheel. Users (not contributors — agents working in this repo see the source file directly) can install it into their own projects with `npx skills add pymc-labs/pathmc --skill pathmc`, which `skills.sh.json` points at `pathmc/skills/`, or with `great-docs skill install pathmc` and keep it fresh with `great-docs skill check --update`, which compares the installed copy's content hash against the installed pathmc package. The same file is also published on the docs site via the `skill` section of `great-docs.yml`.
 
 ## Contributing code via pull requests
 
-The preferred workflow is to fork the repository, clone your fork locally, and develop on a feature branch. Keep pull requests focused on one issue or behavior change, include tests and documentation when appropriate, and explain the user-facing reason for the change in the pull request description.
+The preferred workflow is to fork the repository, clone your fork locally, and develop on a feature branch. Keep pull requests focused on one issue or behavior change, include tests and documentation when appropriate, and explain the user-facing reason for the change in the pull request description. A first pull request also needs a maintainer assignment. See [First pull requests](#first-pull-requests).
+
+### First pull requests
+
+This is the policy enforced by [`.github/workflows/first-pr-assignment.yml`](https://github.com/pymc-labs/pathmc/blob/main/.github/workflows/first-pr-assignment.yml). A pull request is a review obligation. We accept a first pull request for review when a maintainer has assigned that author to an issue in this repository that the pull request fixes. The check applies when the pull request API reports `author_association` as `FIRST_TIMER`, `FIRST_TIME_CONTRIBUTOR`, or `NONE`. A member token sees the first two values for a new author. The workflow token sees `NONE` for those authors, and it still sees `MEMBER`, `OWNER`, `COLLABORATOR`, or `CONTRIBUTOR` for everyone else. It does not flag those established roles, and it does not flag bot actors.
+
+Commenting "I will take this" is not an assignment. Opening an issue and a pull request together is not an assignment. The pull request must name the issue with a closing keyword, for example `Fixes #123`, in the description or a commit message. A bare `#123` does not close the issue. A link to another repository does not count. The assignee match ignores case.
+
+The automatic check adds a `spam?` label and one policy comment. That label is a triage flag, not a rejection. A maintainer removes it by hand. Re-running the workflow does not post a second comment. The workflow does not close the pull request.
+
+### GitHub Actions event policy for pull_request_target
+
+Since 2 December 2026 GitHub blocks the `pull_request_target` event by default in public repositories that have no Actions event policy ([GitHub docs](https://docs.github.com/en/actions/reference/security/securely-using-pull_request_target#default-policy-for-pull_request_target)). A blocked run ends as `startup_failure` with no jobs, and `gh run view` blames the workflow file even though the file is fine. `first-pr-assignment.yml`, `pr-closing-issue-labels.yml`, and `welcome.yml` need this event because they label and comment on pull requests from forks, which the read-only `pull_request` token cannot do. None of them checks out or runs pull request code.
+
+The policy that allows them is kept in [`.github/actions-policies/pull-request-target.json`](https://github.com/pymc-labs/pathmc/blob/main/.github/actions-policies/pull-request-target.json). GitHub does not read this file. A repository admin applies it under Settings > Actions > Policies, or with:
+
+```bash
+gh api -X POST -H "X-GitHub-Api-Version: 2026-03-10" repos/pymc-labs/pathmc/actions/policies --input .github/actions-policies/pull-request-target.json
+```
+
+To change an existing policy, send `PUT repos/pymc-labs/pathmc/actions/policies/<policy id>` with the fields to change ([REST docs](https://docs.github.com/en/rest/actions/policies)).
+
+An event policy is an allowlist for the workflows it targets, so keep it scoped to these files by path and list every event they use: `welcome.yml` also runs on `issues`. A policy that targets every workflow and allows only `pull_request_target` would block the `pull_request` and `push` runs of CI. Organization and repository policies add to each other's restrictions, so a repository policy cannot loosen an organization one.
+
+`tests/test_actions_event_policy.py` checks that the JSON file targets exactly the workflows that use `pull_request_target` and allows every event they use. When a workflow starts or stops using the event, or adds another trigger, update the JSON file in the same pull request and have an admin apply the change after it merges.
 
 ## Local development steps
 
@@ -208,10 +189,18 @@ make refreeze-docs
 git add _freeze/
 ```
 
-This wipes `_freeze/`, re-runs all example and user-guide notebooks except the homepage (which needs a separate build step because of an upstream path-mapping quirk), copies the refreshed homepage cache, and prints a reminder to commit `_freeze/`. Expect this to take a long time: many example notebooks run MCMC sampling.
+This wipes `_freeze/`, re-runs every example and user-guide notebook, and prints a reminder to commit `_freeze/`. Expect this to take a long time: many example notebooks run MCMC sampling.
 
 See the "Building the docs" section of [AGENTS.md](https://github.com/pymc-labs/pathmc/blob/main/AGENTS.md) for freeze-cache details and caveats.
 
 ## README assets on PyPI
 
 The PyPI project page renders `README.md` and loads its images from absolute `raw.githubusercontent.com/.../main/docs/assets/...` URLs at **view** time, not from the sdist. Do not rename or relocate `docs/assets/logo_light.png`, `logo_dark.png`, or `contributors.svg` without updating `README.md`; if those paths disappear from `main`, images break on PyPI for every previously published release. PyPI currently has no dark-mode toggle, so the README uses a `<picture>` block for GitHub (light/dark logos) with a light-background fallback for PyPI.
+
+## Releasing
+
+`make release-patch`, `make release-minor`, and `make release-major` open a pull request that bumps `[project].version` in `pyproject.toml`, the `pathmc` entry in `uv.lock` via `uv lock`, and `CITATION.cff` `version` plus `date-released` (the UTC date the pull request is opened). They compute the next `MAJOR.MINOR.PATCH`, create a `release/pathmc-X.Y.Z` branch, commit only those files, push that branch, and open the pull request. They do not commit on `main`, push `main`, or create a tag. Run them from a clean `main` that matches `origin/main`. If the local checkout is ahead of `origin/main` or has diverged, move those commits to another branch and `git reset --hard origin/main` locally. Fast-forward only when the checkout is behind `origin/main`. Do not push `main`. `pathmc.__version__` stays `importlib.metadata.version`; do not add a second version literal.
+
+After that pull request is squash-merged or rebased, and on the same UTC day as `date-released`, run `make release-publish` from a clean `main` that matches `origin/main`. It tags only the merged bump commit and pushes the bare tag (`0.6.1`, not `v0.6.1`) with your stored credentials. It unsets `GITHUB_TOKEN` and `GH_TOKEN` for that push, so a token in the environment cannot authenticate it. It refuses, and names the fix, if `main` is not that bump, if the tag already exists, if the tag would not equal the package version, if a version field is missing, or if `date-released` is not today's UTC date. It does not commit the date change. Tag on the same UTC day the bump pull request is opened. If that day has passed, later commits landed, the version files disagree, or a version field is missing, Protect main cannot rewrite the tip. Open a new bump pull request that moves all three version files to the next version with today's date, then run `make release-publish` on that bump. Do not reset or align `main` to tag the existing version. A parent commit that cannot be parsed cannot be repaired in place either. Do not add a missing field on the merged tip: that commit is not a bump, and Protect main would reject the rewrite.
+
+The tag push creates the GitHub Release with generated notes and starts the PyPI workflow. Test PyPI runs first. The real upload still waits for approval on the `release` environment. Tag protection and the Protect main ruleset are unchanged. Publishing is an admin action.

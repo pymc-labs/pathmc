@@ -6,14 +6,21 @@ PACKAGE_NAME = pathmc
 BUILD_CHECK_DIR = .build-check
 VENV_JUPYTER := $(CURDIR)/.venv/share/jupyter
 UV_RUN = uv run --locked --all-extras
+# Release targets must not discover the project. --locked and --frozen both
+# exit before the script when uv.lock has no pathmc member or pyproject.toml
+# cannot be parsed, and that failure says to run `uv lock`. Protect main
+# cannot commit that lock. --no-project --no-config starts the stdlib script
+# without reading the project, so the script's named fix is what Make prints.
+# The script runs `uv lock` only after it has switched to the release branch.
+UV_RUN_RELEASE = uv run --no-project --no-config
 REMOTE ?= origin
-REFREEZE_QMD_PAGES := $(shell find docs/examples docs/user_guide -name '*.qmd' ! -name '00-welcome.qmd' | sort)
+REFREEZE_QMD_PAGES := $(shell find docs/examples docs/user_guide -name '*.qmd' | sort)
 
 #################################################################################
 # COMMANDS                                                                      #
 #################################################################################
 
-.PHONY: setup lint check_lint check check-pr check-merge test-fast test test-shard record-test-durations test-nightly jupyter-kernel docs freeze-page refreeze-docs cleandocs build check-build help
+.PHONY: setup lint check_lint check check-pr check-merge dead-code check-doc-calls test-fast test test-shard record-test-durations test-nightly jupyter-kernel docs freeze-page refreeze-docs cleandocs build check-build release-patch release-minor release-major release-publish help
 
 setup: ## Set up the complete development environment (uv)
 	uv sync --all-extras
@@ -46,24 +53,37 @@ check-merge: ## Validate a new branch against its target before publishing (BASE
 	@test -n "$(BASE)" || { echo "Usage: make check-merge BASE=main [REMOTE=origin]"; exit 1; }
 	$(UV_RUN) python scripts/check_pr.py --base "$(BASE)" --remote "$(REMOTE)"
 
+dead-code: ## Print the full Vulture scan and scoped review candidates
+	$(UV_RUN) python scripts/dead_code_report.py --revision "$$(git rev-parse HEAD)"
+
+check-doc-calls: ## Check API call arguments in executable Quarto Python chunks
+	$(UV_RUN) python scripts/check_doc_calls.py
+
 TEST_ENV = OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
 
+# One xdist worker per logical CPU; -n auto counts physical cores
+# instead (psutil is installed through the test extra), which can be
+# fewer than the runner's vCPUs. --dist loadfile keeps a file's
+# tests, and so its module fixtures, on one worker: loadscope or the
+# default load spread a file over workers, so each one rebuilds those
+# fixtures, and on a cold compile cache that is minutes per file.
+
 test-fast: ## Run fast tests, excluding slow MCMC tests and nightly Tier 5
-	$(TEST_ENV) $(UV_RUN) pytest -x -v -n auto --dist loadscope -m "not slow and not nightly"
+	$(TEST_ENV) $(UV_RUN) pytest -x -v -n logical --dist loadfile -m "not slow and not nightly"
 
 test: ## Run per-commit tests with coverage, including slow MCMC, excluding nightly Tier 5
-	$(TEST_ENV) $(UV_RUN) pytest -x -v -n auto --dist loadscope -m "not nightly" --cov=pathmc --cov-report=term-missing
+	$(TEST_ENV) $(UV_RUN) pytest -x -v -n logical --dist loadfile -m "not nightly" --cov=pathmc --cov-report=term-missing
 
 test-shard: ## Run one CI group of the per-commit selection (GROUP=1 SPLITS=4)
 # Shards record coverage and must not enforce the threshold; the combine job does.
 	@test -n "$(GROUP)" && test -n "$(SPLITS)" || { echo "Usage: make test-shard GROUP=1 SPLITS=4"; exit 1; }
-	$(TEST_ENV) $(UV_RUN) pytest -v -n auto --dist loadscope -m "not nightly" --cov=pathmc --cov-report=term-missing --cov-fail-under=0 --splits $(SPLITS) --group $(GROUP) --splitting-algorithm least_duration
+	$(TEST_ENV) $(UV_RUN) pytest -v -n logical --dist loadfile -m "not nightly" --cov=pathmc --cov-report=term-missing --cov-fail-under=0 --splits $(SPLITS) --group $(GROUP) --splitting-algorithm least_duration
 
 record-test-durations: ## Record per-commit timings for the CI split. No fail-fast.
-	$(TEST_ENV) $(UV_RUN) pytest -v -n auto --dist loadscope -m "not nightly" --cov=pathmc --cov-report=term-missing --store-durations --durations-path "$(or $(DURATIONS_PATH),fresh.test_durations)" --junitxml "$(or $(JUNIT_PATH),fresh-junit.xml)"
+	$(TEST_ENV) $(UV_RUN) pytest -v -n logical --dist loadfile -m "not nightly" --cov=pathmc --cov-report=term-missing --store-durations --durations-path "$(or $(DURATIONS_PATH),fresh.test_durations)" --junitxml "$(or $(JUNIT_PATH),fresh-junit.xml)"
 
 test-nightly: ## Run Tier 5 MCMC/SBC and the larger Hypothesis fuzz budget
-	$(TEST_ENV) $(UV_RUN) pytest -x -v -n auto --dist loadscope -m nightly
+	$(TEST_ENV) $(UV_RUN) pytest -x -v -n logical --dist loadfile -m nightly
 
 docs: jupyter-kernel ## Build the documentation site
 	JUPYTER_PATH=$(VENV_JUPYTER) uv run great-docs build
@@ -75,8 +95,6 @@ freeze-page: jupyter-kernel ## Re-execute one doc page and refresh its _freeze/ 
 
 refreeze-docs: jupyter-kernel ## Re-execute all doc notebooks and refresh the committed _freeze/ cache
 	JUPYTER_PATH=$(VENV_JUPYTER) uv run great-docs freeze --clean $(REFREEZE_QMD_PAGES)
-	JUPYTER_PATH=$(VENV_JUPYTER) uv run great-docs build
-	cp -r great-docs/_freeze/index _freeze/
 	@echo "Freeze cache refreshed. Commit with: git add _freeze/"
 
 cleandocs: ## Clean the ephemeral great-docs build directory
@@ -95,6 +113,18 @@ check-build: build ## Build artifacts and smoke-test sdist and wheel installs
 	uv pip install --python $(BUILD_CHECK_DIR)/wheel/bin/python dist/$(PACKAGE_NAME)-*.whl
 	$(BUILD_CHECK_DIR)/wheel/bin/python -c "import $(PACKAGE_NAME); print($(PACKAGE_NAME).__name__)"
 	rm -rf $(BUILD_CHECK_DIR)
+
+release-patch: ## Open a patch-version pull request
+	$(UV_RUN_RELEASE) python scripts/release.py bump patch
+
+release-minor: ## Open a minor-version pull request
+	$(UV_RUN_RELEASE) python scripts/release.py bump minor
+
+release-major: ## Open a major-version pull request
+	$(UV_RUN_RELEASE) python scripts/release.py bump major
+
+release-publish: ## Tag the merged bump and push that bare tag
+	$(UV_RUN_RELEASE) python scripts/release.py publish
 
 #################################################################################
 # Self Documenting Commands                                                     #

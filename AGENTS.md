@@ -4,6 +4,10 @@
 
 Remember, when running into bugs or complex issues, it is not impossible we are finding bugs in external packages. In which case, flag potential issues to the user, suggesting the formation of an issue in the relevant upstream repo.
 
+## The pathmc skill
+
+Before writing a model spec, example, user-guide page, or docstring that uses the pathmc API, read [`pathmc/skills/pathmc/SKILL.md`](pathmc/skills/pathmc/SKILL.md). It is the guide users' agents get, and its gotchas apply here too. `skills.sh.json` points the skills CLI (`npx skills add pymc-labs/pathmc`) at `pathmc/skills/`; do not add copies or stubs of the skill under `.agents/skills/`, because the CLI would install those instead.
+
 ## Workflow
 
 1. Add regression tests and maintain fixtures/setup for the agreed behavior. Existing fixtures may be corrected without separate approval when independent evidence shows they no longer construct the intended inputs; preserve assertions and expected results, and have an independent reviewer verify that the correction preserves the behavioral check. Changes to existing expected behavior still require human review. Never weaken assertions, narrow coverage, or skip a failing case to conceal a defect; remove obsolete tests only with evidence that their contract no longer applies.
@@ -13,8 +17,6 @@ Remember, when running into bugs or complex issues, it is not impossible we are 
 For final validation, run `make check-pr PR=<number>` for an existing pull request, or `make check-merge BASE=main` before creating one. These check the current target branch merged with the committed candidate in a disposable worktree; checking the feature head alone does not reproduce GitHub's merge checkout. The command records the validated head/base/tree and rejects changes to those inputs during the run. See the validation section in `CONTRIBUTING.md` for pushed heads versus unpublished descendants.
 
 For `simulate()` and scaling, prefer tests that leave the module under test: hand-written NumPy oracles, or round-trips into a different entry point (`model()` on simulated frames, `do(raw)` vs `intercept + beta * raw/factor`). Simulate-and-recover alone is blind to silent DGP bugs because the same code generates and checks the data.
-
-Line-level AI attribution is recorded by [git-ai](https://usegitai.com/docs/get-started) into `refs/notes/ai`. It is optional and installed per machine, never per repo — see the "AI code attribution with git-ai" section of [CONTRIBUTING.md](CONTRIBUTING.md) for setup and the `allow_repositories` gotcha.
 
 ## Scratch space (`.scratch/`)
 
@@ -49,12 +51,14 @@ pathmc/
   residuals.py    # Residual covariance structures (LKJ Cholesky, pluggable)
   idata.py        # Internal ArviZ InferenceData accessors
   exceptions.py   # CycleError, DuplicateEquationError, etc.
-  model.py        # PathModel class; model() and simulate() entry points
+  _model.py       # PathModel; model() and simulate() defined here, re-exported from __init__.py
 ```
 
 ## Environment
 
-A [uv](https://docs.astral.sh/uv/)-managed virtualenv at `.venv/`, pinned by `uv.lock` and `.python-version`. Create or update it with `make setup`, which also installs the `prek` git hooks (a fast pre-commit runner) so the lint checks run automatically on `git commit`. Run everything through `uv run` (e.g. `uv run pytest`, `uv run python -c "..."`) — never the system or conda Python.
+A [uv](https://docs.astral.sh/uv/)-managed virtualenv at `.venv/`, pinned by `uv.lock` and `.python-version`. Create or update it with `make setup`, which also installs the `prek` git hooks (a fast pre-commit runner) so the lint checks run automatically on `git commit`. Run every Python command through `uv run` from the root of the checkout you are working in, including one-line helpers and `scripts/*.py` (e.g. `uv run pytest`, `uv run python -c "..."`). Bare `python3` may be a different interpreter, and a command run from another checkout can import that checkout's `pathmc`. The `make` targets already use `uv run`, so call them as plain `make <target>`, not `uv run make`.
+
+The vendored Great Docs skills in `.agents/skills/` call `great-docs` and `python` bare: prefix those with `uv run`, and use `make setup` instead of their `setup-env.sh`.
 
 This package targets **PyMC ≥ 6.0, ArviZ ≥ 1.1, PyTensor ≥ 3.0, and NumPy ≥ 2.0** — all recent majors with breaking API changes from earlier versions. Do not assume pre-6 PyMC or pre-1.0 ArviZ APIs; verify against the installed versions (`uv run python -c "import pymc, arviz; print(pymc.__version__, arviz.__version__)"`) or the current upstream docs when unsure.
 
@@ -100,7 +104,3 @@ GitHub Issues (`gh` CLI). See `docs/agents/issue-tracker.md`.
 ### Domain docs
 
 Single-context: `CONTEXT.md` + `docs/adr/`. See `docs/agents/domain.md`.
-
-### Autonomous workflows
-
-- **Bugs**: `fix-bug` skill — `fix bug #N`
