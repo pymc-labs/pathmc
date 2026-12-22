@@ -568,6 +568,7 @@ class PathModel:
         # Fit-time data-basis state. Later compiles (predictions, set_priors)
         # replay it so knots are not recomputed on a query frame.
         self._frozen_basis_states: dict[Any, Any] | None = None
+        self._prior_predictive_model: pm.Model | None = None
 
         defaults = default_priors(
             spec,
@@ -639,6 +640,7 @@ class PathModel:
         _reject_within_block_directed_edges(self._spec, caller="model")
         # Drop any generative sibling; it must be rebuilt against this compile.
         self._residual_predictive_model = None
+        self._prior_predictive_model = None
         self._gen_model = compile_to_pymc(
             self._spec,
             self._data,
@@ -971,12 +973,38 @@ class PathModel:
         """
         self._require_data("sample_prior_predictive")
         assert self._gen_model is not None
+        assert self._data is not None
+        sampling_model = self._gen_model
+        if (
+            self._graph_info.residual_blocks
+            and getattr(self._gen_model, "_pathmc_panel_scan", None) is None
+        ):
+            prior_model = self._prior_predictive_model
+            if prior_model is None:
+                prior_model = compile_to_pymc(
+                    self._spec,
+                    self._data,
+                    self._design_matrices,
+                    families=self._families,
+                    panel_info=self._panel_info,
+                    pooling=self._pooling,
+                    latent=self._latent,
+                    graph_info=self._graph_info,
+                    priors=self._priors,
+                    generative=False,
+                    prior_predictive=True,
+                    initial=self._initial_internal,
+                    replay_states=self._frozen_basis_states,
+                )
+                self._prior_predictive_model = prior_model
+            self._sync_predictive_shared(prior_model)
+            sampling_model = prior_model
         # Prior predictive is free-running by definition: the scan must carry
         # its own simulated previous values, never the observed ones. The
         # generative model can be the same object as the observation model
         # (when every outcome was skipped as NaN), so force the flag rather
         # than relying on it still being 0.
-        with self._gen_model, _observed_carry(self._gen_model, False):
+        with sampling_model, _observed_carry(sampling_model, False):
             return pm.sample_prior_predictive(**kwargs)
 
     def summary(self) -> pd.DataFrame:
@@ -1818,12 +1846,12 @@ class PathModel:
         )
 
     def _sync_predictive_shared(self, sibling: pm.Model) -> None:
-        """Copy estimation-model shared values onto the generative sibling.
+        """Copy current shared values onto a separately compiled model.
 
         ``do()`` rewrites categorical bases on the estimation model before
-        sampling. The sibling is compiled once and must see those values,
-        plus any other shared data, or predictive draws use the pre-intervention
-        design.
+        sampling. Predictive and prior-predictive siblings are compiled once
+        and must see those values, plus any other shared data, or their draws
+        use stale covariates.
         """
         assert self._gen_model is not None
         for name, var in self._gen_model.named_vars.items():

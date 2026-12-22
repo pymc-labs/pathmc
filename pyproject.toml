@@ -55,6 +55,8 @@ Contributing = "https://github.com/pymc-labs/pathmc/blob/main/CONTRIBUTING.md"
 [dependency-groups]
 dev = [
     "build",
+    "ty==1.5.0",
+    "vulture==2.16",
     "hypothesis>=6.170.14",
     "ipykernel",
     "mypy",
