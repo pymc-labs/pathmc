@@ -770,6 +770,42 @@ class TestIntegerCategoricalAdjustment:
         adjusted = model.adjustment_model("X -> Y", adjustment_set={"region"})
         assert adjusted.formula == "Y ~ X + C(region, reference=2)"
 
+    @pytest.mark.parametrize(
+        ("reference_source", "levels"),
+        [
+            ("1e20", (2e20, 1e20, 3e20)),
+            (r"'A\x2bB'", ("A", "A+B", "B")),
+            (r"'A\x2cB'", ("A", "A,B", "B")),
+            (r"'A\x3bB'", ("A", "A;B", "B")),
+            (r"'A\x7eB'", ("A", "A~B", "B")),
+            (r"'A\x3a=B'", ("A", "A:=B", "B")),
+        ],
+    )
+    def test_categorical_reference_source_round_trips(self, reference_source, levels):
+        df = _integer_region_fork(n=90)
+        df["region"] = df["region"].map(dict(enumerate(levels, start=1)))
+        outcome_formula = f"Y ~ X + C(region, reference={reference_source})"
+        model = pathmc.model(f"X ~ C(region)\n{outcome_formula}", data=df)
+        adjusted = model.adjustment_model("X -> Y")
+
+        assert adjusted.formula == outcome_formula
+        pd.testing.assert_frame_equal(
+            pd.DataFrame(adjusted.outcome_model.design("Y")),
+            pd.DataFrame(model.design("Y")),
+        )
+
+    def test_categorical_treatment_keeps_nonlinear_level_contrasts(self):
+        z = np.tile([1, 2, 3], 10)
+        y = np.tile([0.0, 3.0, 0.2], 10)
+        df = pd.DataFrame({"Z": z, "Y": y})
+        model = pathmc.model("Y ~ C(Z, reference=1)", data=df)
+        adjusted = model.adjustment_model("Z -> Y")
+
+        assert adjusted.formula == "Y ~ C(Z, reference=1)"
+        design = pd.DataFrame(adjusted.outcome_model.design("Y"))
+        assert _ols_slope(design, y, "Z[T.2]") == pytest.approx(3.0)
+        assert _ols_slope(design, y, "Z[T.3]") == pytest.approx(0.2)
+
     def test_custom_formula_with_c_is_unchanged(self):
         df = _integer_region_fork(n=400)
         model = pathmc.model(
@@ -793,6 +829,25 @@ class TestIntegerCategoricalAdjustment:
         design = pd.DataFrame(adjusted.outcome_model.design("Y"))
         assert "Z" in design.columns
         assert not any(str(col).startswith("Z[") for col in design.columns)
+
+
+@pytest.mark.parametrize("data_bound", [False, True])
+def test_inferred_outcome_coding_takes_priority_over_hierarchical_confounder(
+    rng, data_bound
+):
+    df = _region_fork_df(rng)
+    spec = "X ~ C(region, prior='hierarchical')\nY ~ X + region"
+    model = pathmc.model(spec, data=df if data_bound else None)
+    adjusted = model.adjustment_model("X -> Y", data=None if data_bound else df)
+
+    assert adjusted.formula == "Y ~ X + region"
+    design = pd.DataFrame(adjusted.outcome_model.design("Y"))
+    assert list(design.columns) == [
+        "Intercept",
+        "X",
+        "region[T.south]",
+        "region[T.west]",
+    ]
 
 
 class TestInnerModelTypes:
