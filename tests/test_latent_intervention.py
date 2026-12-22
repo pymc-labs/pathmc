@@ -201,3 +201,31 @@ def test_latent_intervention_preserves_unrelated_block_path(mock_pymc_sample):
     unheld = model.do()
     assert float(unheld.mean("L")) == pytest.approx(6)
     assert float(unheld.mean("Y")) == pytest.approx(108)
+
+
+@pytest.mark.parametrize("latent", ["Y_predictors", "beta_Y"])
+def test_latent_name_can_match_a_pymc_coordinate_or_parameter(mock_pymc_sample, latent):
+    frame = pd.DataFrame({
+        "X": [1.0, 3.0],
+        "A": [7.0, 11.0],
+        "B": [2.0, 6.0],
+        "Y": [0.0, 0.0],
+    })
+    model = pathmc.model(
+        f"A ~ 0 + 1*X\nB ~ 0 + 2*X\nA ~~ B\n{latent} ~ 0 + 3*A\nY ~ 0 + {latent}",
+        data=frame,
+        latent=[latent],
+    )
+    model.fit(random_seed=1, compute_log_likelihood=False)
+    _pin(model, {"beta_Y": {latent: 4.0}})
+    model._idata.posterior["sigma_Y"] = model._idata.posterior["sigma_Y"] * 0 + 1e-8
+
+    held = model.do(set={latent: 9})
+    assert float(held.mean("Y")) == pytest.approx(36)
+
+    predictive = model.do(set={latent: 9}, kind="predictive", random_seed=1)
+    assert float(predictive.mean("Y")) == pytest.approx(36)
+
+    parent_held = model.do(set={"A": 9}, kind="predictive", random_seed=1)
+    assert float(parent_held.mean(latent)) == pytest.approx(27)
+    assert float(parent_held.mean("Y")) == pytest.approx(108)
