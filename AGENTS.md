@@ -14,19 +14,19 @@ Before writing a model spec, example, user-guide page, or docstring that uses th
 2. Run the relevant gate tests, e.g. `uv run pytest tests/test_<module>.py -x -v`. `make test-fast` skips slow MCMC tests and the nightly job (Tier 5 plus the larger Hypothesis fuzz budget). `make test` runs the per-commit suite, including slow MCMC and the small fuzz budget, and excludes nightly Tier 5. CI runs that same selection on four computers with `make test-shard`; local `make test` stays one run and is not parameterized.
 3. Run `make lint` before considering work done or committing. It runs `prek run --all-files` (ruff, ruff-format, mypy, YAML/TOML, license checks).
 
+Before proposing or merging a PR, inspect its diff against the target branch. Review the diff stats and changed-file list, and inspect generated additions to verify that they belong to the requested change. Do this for each PR in a batch, even when CI is green. Before merging, surface any unusually large or surprising additions to the user with their size and purpose, even if they appear justified. If anything falls outside the agreed scope or its purpose is unclear, stop and flag it to the user before proceeding.
+
 For final validation, run `make check-pr PR=<number>` for an existing pull request, or `make check-merge BASE=main` before creating one. These check the current target branch merged with the committed candidate in a disposable worktree; checking the feature head alone does not reproduce GitHub's merge checkout. The command records the validated head/base/tree and rejects changes to those inputs during the run. See the validation section in `CONTRIBUTING.md` for pushed heads versus unpublished descendants.
 
 For `simulate()` and scaling, prefer tests that leave the module under test: hand-written NumPy oracles, or round-trips into a different entry point (`model()` on simulated frames, `do(raw)` vs `intercept + beta * raw/factor`). Simulate-and-recover alone is blind to silent DGP bugs because the same code generates and checks the data.
 
-## Scratch space (`.scratch/`)
+## Local investigations and scratch space (`.scratch/`)
 
-Put developer-local and ephemeral files in `.scratch/` at the repo root — it is gitignored. Never add scratch files to the tracked tree. Use it for drafts and throwaways that should not be committed, for example:
+Performance investigations and other exploratory work are local and inform decisions. Keep investigation scripts, notebooks, data, raw outputs, analyses, and reports in the gitignored `.scratch/` directory at the repo root. Never force-add these files or move them elsewhere in the tracked tree for a PR.
 
-- GitHub issue or PR description drafts
-- Exploration marimo notebooks (e.g. `uv run marimo edit .scratch/my_explore.py`)
-- Ad-hoc scripts, specs, or notes while investigating a bug
+When an investigation leads to an agreed change, include the lasting production changes, regression tests, and any documentation updates required by that change. Commit the required `_freeze/` cache when updating executable documentation as described below.
 
-Create subdirectories under `.scratch/` if it helps keep things tidy.
+Use `.scratch/` for other temporary files too, such as GitHub issue or PR description drafts. Create subdirectories as needed.
 
 ## Required Module Structure
 

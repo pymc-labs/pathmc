@@ -14,10 +14,10 @@ fresh.test_durations
 fresh-junit.xml
 drift-summary.txt
 
-# Agent/developer scratch space — never commit contents.
+# Local investigations and scratch files. Never force-add or commit contents.
 .scratch/
 
-# Generated benchmark measurements are reported on PRs.
+# Keep generated benchmark measurements local.
 /benchmarks/results/
 
 # Ignore accidental agent PR-summary drafts.
