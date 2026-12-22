@@ -387,6 +387,9 @@ def test_panel_shared_gap_and_joint_likelihood(family: str) -> None:
     np.testing.assert_allclose(mu_m_actual, response, atol=1e-12)
     np.testing.assert_allclose(mu_y_actual, mu_y)
     assert logp_actual == pytest.approx((m_logp + y_logp).sum())
+    if not continuous:
+        point["M_unobserved"][0] = -1
+        assert evaluate(point)[-1] == -np.inf
 
 
 @pytest.mark.parametrize("panel", [False, True])

@@ -4003,10 +4003,15 @@ def _compile_scan_panel(
                     gap_dist = dist.dist(
                         **kwargs, **{mean_arg: mu_all[gap_indices[var]]}
                     )
-                    pm.Potential(
-                        f"_gap_logp_{var}",
-                        pm.logp(gap_dist, gap) - pm.logp(gap, gap),
+                    reference_logp = pm.logp(gap, gap)
+                    # A proposal outside the support already has zero density
+                    # under the reference RV. Avoid subtracting infinities.
+                    correction = pt.switch(
+                        pt.isinf(reference_logp),
+                        0.0,
+                        pm.logp(gap_dist, gap) - reference_logp,
                     )
+                    pm.Potential(f"_gap_logp_{var}", correction)
                     measured = dist(
                         f"{var}_observed",
                         **kwargs,
