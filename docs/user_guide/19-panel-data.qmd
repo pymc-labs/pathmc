@@ -502,9 +502,7 @@ Regression tests cover sparse stochastic AR(1) panels with one and three units t
 
 Singleton scans previously failed while shared inputs were converted to constants. Explicit scan-boundary shapes preserve `(time, unit)` arrays and `(unit,)` carry states, including `unit=1`, without freezing the retained model's shared values. Same-shape data updates and interventions remain supported; changing a scan panel's number of units or periods still requires rebuilding the model.
 
-Compilation/JIT cost can outweigh retained-sampling gains on short panels. Compare end-to-end fitting time and effective samples per second with adequate multiple-chain diagnostics before choosing a route; a successful short fit is only an execution check. The maintained [sampling benchmark and report](https://github.com/pymc-labs/pathmc/blob/main/benchmarks/README.md) distinguish cold caches, primed disk caches, failed runs, and poor mixing. Kalman marginalization and sampler-default changes are separate work.
-
-In the recorded controlled-start CPU comparison, all six measured runs per route passed the diagnostic criteria for the one-unit, 30-period, 20%-observed fixture. NumPyro's warm median minimum monitored bulk ESS/s was 50.9 versus 29.2 for native PyMC, with peak-RSS medians of 0.92 versus 0.45 GiB. The larger 300-period workloads left the useful-inference ranking unresolved because of poor mixing. Use the report's complete workload results and initialization/cache settings when applying this bounded guidance.
+Compilation/JIT cost can outweigh retained-sampling gains on short panels. Use short fits to check execution. Before choosing a route, compare end-to-end fitting time and effective samples per second alongside multiple-chain convergence diagnostics.
 
 The same machinery works for forward simulation. `pathmc.simulate()` treats
 `init_{var}` as a required parameter alongside coefficients and scales — use
