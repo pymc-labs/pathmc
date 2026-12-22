@@ -153,3 +153,51 @@ def test_latent_reading_block_member_is_severed(
     assert float(held.mean("L")) == pytest.approx(4.0)
     assert float(held.mean("Z")) == pytest.approx(held_mean)
     assert float(model.ate("Z", "L", values=(0, 1)).mean()) == pytest.approx(ate_mean)
+
+
+@pytest.mark.parametrize("kind", ["mean", "predictive"])
+def test_intervention_distinguishes_identical_latent_equations(mock_pymc_sample, kind):
+    frame = pd.DataFrame({"X": [1.0, 3.0], "Y1": [0.0, 0.0], "Y2": [0.0, 0.0]})
+    model = pathmc.model(
+        "L1 ~ 0 + 1*X\nL2 ~ 0 + 1*X\nY1 ~ 0 + 4*L1\nY2 ~ 0 + 5*L2",
+        data=frame,
+        latent=["L1", "L2"],
+    )
+    model.fit(random_seed=1, compute_log_likelihood=False)
+    for name in ("sigma_Y1", "sigma_Y2"):
+        model._idata.posterior[name] = model._idata.posterior[name] * 0 + 1e-8
+
+    one_held = model.do(set={"L1": 9}, kind=kind, random_seed=1)
+    assert float(one_held.mean("L2")) == pytest.approx(2)
+    assert float(one_held.mean("Y1")) == pytest.approx(36)
+    assert float(one_held.mean("Y2")) == pytest.approx(10)
+
+    both_held = model.do(set={"L1": 9, "L2": -2}, kind=kind, random_seed=1)
+    assert float(both_held.mean("Y1")) == pytest.approx(36)
+    assert float(both_held.mean("Y2")) == pytest.approx(-10)
+
+
+def test_latent_intervention_preserves_unrelated_block_path(mock_pymc_sample):
+    frame = pd.DataFrame({
+        "X": [1.0, 3.0],
+        "A": [7.0, 11.0],
+        "B": [2.0, 6.0],
+        "Y": [0.0, 0.0],
+        "Z": [0.0, 0.0],
+    })
+    model = pathmc.model(
+        "A ~ 0 + 1*X\nB ~ 0 + 2*X\nA ~~ B\nL ~ 0 + 3*A\nZ ~ 0 + 3*B\nY ~ 0 + 4*L",
+        data=frame,
+        latent=["L"],
+    )
+    model.fit(random_seed=1, compute_log_likelihood=False)
+
+    held = model.do(set={"L": 9})
+    assert float(held.mean("Y")) == pytest.approx(36)
+    assert float(held.mean("Z")) == pytest.approx(12)
+
+    # The reported latent mean uses structural A = X. Y's estimation
+    # predictor uses the measured A rows, which differ from X here.
+    unheld = model.do()
+    assert float(unheld.mean("L")) == pytest.approx(6)
+    assert float(unheld.mean("Y")) == pytest.approx(108)

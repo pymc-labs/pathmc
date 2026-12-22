@@ -1732,182 +1732,6 @@ def _require_do_kind(kind: str) -> None:
         raise ValueError(f"kind must be 'mean' or 'predictive', got {kind!r}.")
 
 
-def _unwrap_view(node: Any) -> Any:
-    """Drop Deterministic view wrappers so a replacement hits the value tensor."""
-    from pytensor.compile.ops import ViewOp
-
-    while node.owner is not None and isinstance(node.owner.op, ViewOp):
-        node = node.owner.inputs[0]
-    return node
-
-
-def _ancestor_ids(node: Any, cache: dict[int, set[int]]) -> set[int]:
-    key = id(node)
-    found = cache.get(key)
-    if found is None:
-        found = {key} | {id(ancestor) for ancestor in ancestors([node])}
-        cache[key] = found
-    return found
-
-
-def _block_member_ids(model: pm.Model, graph_info: GraphInfo) -> set[int]:
-    """Named tensors a ``~~`` member contributes to a structural equation."""
-    if not graph_info.residual_blocks:
-        return set()
-    members = set().union(*graph_info.residual_blocks)
-    found: set[int] = set()
-    for name in members:
-        for key in (name, f"mu_{name}"):
-            if key not in model.named_vars:
-                continue
-            node = model[key]
-            found.add(id(node))
-            found.add(id(_unwrap_view(node)))
-    return found
-
-
-def _same_op(left: Any, right: Any) -> bool:
-    left_op = left.owner.op
-    right_op = right.owner.op
-    if type(left_op) is not type(right_op):
-        return False
-    if str(getattr(left_op, "scalar_op", None)) != str(
-        getattr(right_op, "scalar_op", None)
-    ):
-        return False
-    return getattr(left_op, "new_order", None) == getattr(right_op, "new_order", None)
-
-
-def _constant_equal(left: Any, right: Any) -> bool:
-    from pytensor.graph.basic import Constant
-
-    if not isinstance(left, Constant) or not isinstance(right, Constant):
-        return False
-    try:
-        return bool(np.array_equal(np.asarray(left.data), np.asarray(right.data)))
-    except (TypeError, ValueError):
-        return False
-
-
-def _same_latent_expression(
-    structural: Any,
-    candidate: Any,
-    block_ids: set[int],
-    memo: dict[tuple[int, int], bool],
-) -> bool:
-    """Whether *candidate* is *structural* with ``~~`` parents observed.
-
-    Estimation inlines a latent that reads a block member using the observed
-    column, not ``mu_{member}``. The multiply that consumes that copy
-    (``4*L``, ``L:W``) is a different expression and must not match.
-    """
-    key = (id(structural), id(candidate))
-    cached = memo.get(key)
-    if cached is not None:
-        return cached
-    memo[key] = False
-    if id(structural) in block_ids or id(_unwrap_view(structural)) in block_ids:
-        memo[key] = True
-        return True
-    if structural is candidate:
-        memo[key] = True
-        return True
-    left = _unwrap_view(structural)
-    right = _unwrap_view(candidate)
-    if left.owner is None or right.owner is None:
-        matched = (
-            left.owner is None and right.owner is None and _constant_equal(left, right)
-        )
-        memo[key] = matched
-        return matched
-    if not _same_op(left, right) or len(left.owner.inputs) != len(right.owner.inputs):
-        return False
-    matched = all(
-        _same_latent_expression(inp, other, block_ids, memo)
-        for inp, other in zip(left.owner.inputs, right.owner.inputs, strict=True)
-    )
-    memo[key] = matched
-    return matched
-
-
-def _latent_predictor_nodes(
-    model: pm.Model, graph_info: GraphInfo, var: str
-) -> list[Any]:
-    """Return tensors other equations use as a deterministic latent's value.
-
-    The compiler stores ``pm.Deterministic(f"mu_{var}", mu)`` and hands
-    descendants the raw linear predictor, not that named node. ``pm.do``
-    replaces only named variables, so an intervention on ``mu_{var}`` leaves
-    the predictor in every descendant. A latent that reads a ``~~`` member
-    is inlined again with that member's observed column, so descendants do
-    not share ``mu_{var}`` either.
-    """
-    mu_name = f"mu_{var}"
-    if mu_name not in model.named_vars or var in model.named_vars:
-        return []
-    structural = _unwrap_view(model[mu_name])
-    found: list[Any] = []
-    seen: set[int] = set()
-    cache: dict[int, set[int]] = {}
-    block_ids = _block_member_ids(model, graph_info)
-    match_memo: dict[tuple[int, int], bool] = {}
-
-    def add(node: Any) -> None:
-        node = _unwrap_view(node)
-        if id(node) in seen or getattr(node, "name", None):
-            return
-        seen.add(id(node))
-        found.append(node)
-
-    for other in graph_info.endogenous:
-        if other == var:
-            continue
-        other_mu_name = f"mu_{other}"
-        if other_mu_name not in model.named_vars:
-            continue
-        other_mu = model[other_mu_name]
-        if id(structural) in _ancestor_ids(other_mu, cache):
-            add(structural)
-            continue
-        for node in (other_mu, *ancestors([other_mu])):
-            if _same_latent_expression(structural, node, block_ids, match_memo):
-                add(node)
-    return found
-
-
-def _sever_deterministic_latents(
-    gen_model: pm.Model,
-    graph_info: GraphInfo,
-    interventions: Mapping[str, np.ndarray],
-) -> pm.Model:
-    """Replace unnamed latent predictors so descendants cannot recompute them.
-
-    Returns *gen_model* unchanged when no intervened latent has an unnamed
-    predictor. Stochastic latents are named variables and stay on ``pm.do``.
-    """
-    pairs: list[tuple[Any, np.ndarray]] = []
-    for var, arr in interventions.items():
-        if var not in graph_info.latent:
-            continue
-        for node in _latent_predictor_nodes(gen_model, graph_info, var):
-            pairs.append((node, np.asarray(arr, dtype=node.dtype)))
-    if not pairs:
-        return gen_model
-    from pymc.model.fgraph import (
-        fgraph_from_model,
-        model_from_fgraph,
-        toposort_replace,
-    )
-
-    fgraph, memo = fgraph_from_model(gen_model, inlined_views=True)
-    replacements = []
-    for node, value in pairs:
-        cloned = memo[node]
-        replacements.append((cloned, cloned.type.filter_variable(value)))
-    toposort_replace(fgraph, tuple(replacements))
-    return model_from_fgraph(fgraph, mutate_fgraph=True)
-
-
 def run_do_pymc(
     gen_model: pm.Model,
     graph_info: GraphInfo,
@@ -2004,20 +1828,10 @@ def run_do_pymc(
     scaled_interventions: dict[str, np.ndarray] = {}
     data_basis_bindings = getattr(gen_model, "_pathmc_data_bases", {})
     for var, val in set.items():
-        # Generative siblings name the block member itself. Descendants
-        # read that realized value, so replacing it drops the intervened
-        # parent's residual and leaves the descendant's own joint slice.
-        # Block members read the structural mean, so the mean walk below
-        # also substitutes ``mu_{var}`` or ``pathmc_resp_{var}``.
+        # Replace the predictor descendants read and, when separate, the
+        # structural mean used by residual-block equations.
         keys: list[str] = []
-        if var in block_vars and var in gen_model.named_vars:
-            keys.append(var)
-            mu_name = f"mu_{var}"
-            if mu_name in gen_model.named_vars:
-                keys.append(mu_name)
-        elif var in latent and var in gen_model.named_vars:
-            # Stochastic latents are named RVs. Descendants read that RV;
-            # replacing only ``mu_{var}`` leaves the factual posterior draws.
+        if (var in block_vars or var in latent) and var in gen_model.named_vars:
             keys.append(var)
             mu_name = f"mu_{var}"
             if mu_name in gen_model.named_vars:
@@ -2040,11 +1854,6 @@ def run_do_pymc(
             ).items():
                 replacements[data_name] = columns.astype(gen_model[data_name].dtype)
 
-    source_model = gen_model
-    gen_model = _sever_deterministic_latents(
-        gen_model, graph_info, scaled_interventions
-    )
-
     if kind == "mean":
         with _forced_generative_carry(gen_model):
             do_model = pm.do(gen_model, replacements)
@@ -2052,8 +1861,8 @@ def run_do_pymc(
         mean_det_names: dict[str, str] = {}
         expr_replacements: dict[Any, Any] = {}
         # Block members read the parent's structural mean, not its free RV.
-        # Severed latents are already constants. pm.do replaced named RVs,
-        # which non-block equations read.
+        # pm.do already replaced named RVs, which non-block equations read,
+        # and both forms of any held latent or block member.
         for var, arr in scaled_interventions.items():
             if var in latent or var in block_vars:
                 continue
@@ -2123,6 +1932,10 @@ def run_do_pymc(
                     if binding:
                         expr_replacements.update(binding)
                     elif var in do_model.named_vars:
+                        if var in latent and families.get(var) != "latent_normal":
+                            # This predictor uses measured block parents, while
+                            # mu_{var} reports the separate structural mean.
+                            continue
                         model_var = do_model[var]
                         if model_var.dtype.startswith("float"):
                             expr_replacements[model_var] = response_expr
@@ -2177,7 +1990,7 @@ def run_do_pymc(
             "ignore", message="Could not extract data from symbolic observation"
         )
         ppc_kwargs = _residual_predictive_sample_kwargs(
-            source_model, do_model, graph_info, set
+            gen_model, do_model, graph_info, set
         )
         with do_model:
             ppc = pm.sample_posterior_predictive(

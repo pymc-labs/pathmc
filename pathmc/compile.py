@@ -1029,9 +1029,10 @@ def compile_to_pymc(
             )
             mu_gen = build_mu(mu_specs[var], resolver_gen, beta, pt.zeros(len(data)))
 
-            if (not generative) and _references_block_members(
+            observed_block_parents = not generative and _references_block_members(
                 mu_specs[var], block_vars
-            ):
+            )
+            if observed_block_parents:
                 resolver_est = _make_cross_sectional_resolver(
                     data,
                     data_vars,
@@ -1090,6 +1091,13 @@ def compile_to_pymc(
                 )
             else:
                 structural_means[var] = mu_det
+
+            if var in latent and family != "latent_normal":
+                # Interventions must replace the exact predictor descendants read.
+                # The measured-block version is distinct from the structural mean.
+                mu_est = (
+                    pm.Deterministic(var, mu_est) if observed_block_parents else mu_det
+                )
 
             rv = _emit_free_rv(var, mu_est, family, latent, sparse_data, priors)
             if family in ("bernoulli", "poisson", "negbinomial"):
