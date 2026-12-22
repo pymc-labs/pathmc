@@ -639,7 +639,7 @@ class PathModel:
         self._query_cache.clear()
         _reject_within_block_directed_edges(self._spec, caller="model")
         # Drop any generative sibling; it must be rebuilt against this compile.
-        self._residual_predictive_model = None
+        self._row_predictive_model = None
         self._prior_predictive_model = None
         self._gen_model = compile_to_pymc(
             self._spec,
@@ -669,7 +669,7 @@ class PathModel:
             if var in block_vars:
                 continue
             if var not in self._latent and var in self._data.columns:
-                if np.isnan(np.asarray(self._data[var].to_numpy(), dtype=float)).any():
+                if not np.isfinite(self._data[var].to_numpy().astype(float)).all():
                     continue
                 family = self._families.get(var, "gaussian")
                 vals = self._data[var].to_numpy()
@@ -1298,6 +1298,25 @@ class PathModel:
                             idata, model=prediction_model, **kwargs
                         )
                 else:
+                    if (
+                        scan_info is not None
+                        and scan_info.sparse_outcomes
+                        and not one_step_ahead
+                    ):
+                        if kwargs.get("var_names") is None:
+                            kwargs["var_names"] = [
+                                r.lhs
+                                for r in self._spec.regressions
+                                if r.lhs not in self._latent
+                            ]
+                        requested = kwargs.pop("sample_vars", []) or []
+                        if isinstance(requested, str):
+                            requested = [requested]
+                        kwargs["sample_vars"] = sorted(
+                            set(requested)
+                            | set(scan_info.carry_noise)
+                            | {f"{var}_unobserved" for var in scan_info.sparse_outcomes}
+                        )
                     if scan_info is not None and self._spec.residual_covs:
                         # Block outcomes are named slices of joint observations.
                         # Include the slices and refresh their single joint draw.
@@ -1871,19 +1890,17 @@ class PathModel:
     def _predictive_gen_model(self) -> pm.Model:
         """Return the model predictive ``do()`` should sample.
 
-        Residual-block members are observed on the estimation model, so its
-        free RVs are noise-free and descendant predictive draws omit upstream
-        residual noise. A generative sibling keeps those members as slices of
-        a free joint. Models without ``~~`` keep using the estimation model.
+        A row-wise generative sibling samples a new outcome on every row,
+        including residual-block members and partially measured outcomes.
         """
         assert self._gen_model is not None
         assert self._data is not None
-        if (
-            not self._graph_info.residual_blocks
-            or getattr(self._gen_model, "_pathmc_panel_scan", None) is not None
+        if getattr(self._gen_model, "_pathmc_panel_scan", None) is not None or not (
+            self._graph_info.residual_blocks
+            or bool(getattr(self._gen_model, "_pathmc_sparse_outcomes", ()))
         ):
             return self._gen_model
-        sibling = getattr(self, "_residual_predictive_model", None)
+        sibling = getattr(self, "_row_predictive_model", None)
         if sibling is None:
             sibling = compile_to_pymc(
                 self._spec,
@@ -1897,7 +1914,7 @@ class PathModel:
                 priors=self._priors,
                 generative=True,
             )
-            self._residual_predictive_model = sibling
+            self._row_predictive_model = sibling
         self._sync_predictive_shared(sibling)
         return sibling
 
@@ -2597,7 +2614,11 @@ class PathModel:
                         list(self._graph_info.topological_order),
                     )
                     result = run_do_static_panel(
-                        gen_model=self._gen_model,
+                        gen_model=(
+                            self._predictive_gen_model()
+                            if kind == "predictive"
+                            else self._gen_model
+                        ),
                         graph_info=self._graph_info,
                         idata=idata,
                         data=self._data,

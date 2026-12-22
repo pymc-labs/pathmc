@@ -82,6 +82,8 @@ class PanelScanInfo:
     unit_labels: list[str] = field(default_factory=list)
     time_values: list = field(default_factory=list)
     gaussian_states: tuple[str, ...] = ()
+    sparse_outcomes: tuple[str, ...] = ()
+    carry_noise: tuple[str, ...] = ()
     initial_nodes: dict[str, str] = field(default_factory=dict)
     initial_values: dict[str, np.ndarray] = field(default_factory=dict)
     exogenous: tuple[str, ...] = ()
@@ -816,7 +818,7 @@ def compile_to_pymc(
         v = reg.lhs
         if v not in latent and v in data.columns:
             vals = np.asarray(data[v].to_numpy(), dtype=float)
-            if np.isnan(vals).any():
+            if not generative and not np.isfinite(vals).all():
                 sparse_data[v] = np.ma.masked_invalid(vals)
 
     with pm.Model(coords=coords) as pymc_model:
@@ -1099,6 +1101,8 @@ def compile_to_pymc(
 
     pymc_model._pathmc_block_joint_rvs = block_joint_rvs
     pymc_model._pathmc_categorical_vars = categorical_source_vars
+    pymc_model._pathmc_sparse_outcomes = tuple(sparse_data)
+    pymc_model._pathmc_unconditioned_outcomes = generative
     return pymc_model
 
 
@@ -2907,6 +2911,35 @@ def _policy_step_action(
     )
 
 
+def _scan_gap_reference(var: str, family: str, size: int) -> Any:
+    """Give a centered gap value the support needed by the fitted sampler."""
+    name = f"{var}_unobserved"
+    if family == "bernoulli":
+        return pm.Bernoulli(name, p=0.5, shape=size)
+    if family == "poisson":
+        return pm.Poisson(name, mu=1, shape=size)
+    if family == "negbinomial":
+        return pm.NegativeBinomial(name, mu=1, alpha=1, shape=size)
+    if family == "studentt":
+        return pm.StudentT(name, nu=4, shape=size)
+    return pm.Normal(name, shape=size)
+
+
+def _scan_likelihood(
+    var: str, family: str, model: pm.Model, sigma_rvs: dict[str, Any]
+) -> tuple[Any, str, dict[str, Any]]:
+    """Return the scan likelihood, its response-mean argument and dispersion."""
+    if family == "bernoulli":
+        return pm.Bernoulli, "p", {}
+    if family == "poisson":
+        return pm.Poisson, "mu", {}
+    if family == "negbinomial":
+        return pm.NegativeBinomial, "mu", {"alpha": model[f"alpha_disp_{var}"]}
+    if family == "studentt":
+        return pm.StudentT, "mu", {"nu": model[f"nu_{var}"], "sigma": sigma_rvs[var]}
+    return pm.Normal, "mu", {"sigma": sigma_rvs[var]}
+
+
 def _compile_scan_panel(
     spec: Spec,
     data: nw.DataFrame,
@@ -3008,9 +3041,21 @@ def _compile_scan_panel(
         v = reg.lhs
         if v not in latent and v in data.columns:
             raw = np.asarray(data_sorted[v].to_numpy(), dtype=float)
-            if np.isnan(raw).any():
+            if not np.isfinite(raw).all():
                 panel_vals = raw.reshape(n_units, n_times).T
                 sparse_panel_data[v] = np.ma.masked_invalid(panel_vals)
+
+    for var, observed in sparse_panel_data.items():
+        sparse_panel_data[var] = _observation_for_family(
+            var, observed, families.get(var, "gaussian")
+        )
+    predictor_names = {
+        base
+        for reg in spec.regressions
+        for term in reg.terms
+        for base in _scan_term_base_vars(term)
+    }
+    sparse_states = set(sparse_panel_data) & predictor_names if not coherent else set()
 
     # --- coords ---
     coords: dict[str, Any] = {}
@@ -3197,6 +3242,12 @@ def _compile_scan_panel(
                 mat = _reshape_to_panel(data_sorted, base_var, n_units, n_times)
                 init_endo[base_var] = mat[0].astype("float64")
 
+        # An unavailable first row cannot serve as the implicit pre-sample
+        # state. Use the same zero baseline as a lag base without data.
+        for base_var in set(lag_map.values()) & sparse_panel_data.keys():
+            values = init_endo[base_var]
+            init_endo[base_var] = np.where(np.isfinite(values), values, 0.0)
+
         init_exog_lag: dict[str, np.ndarray] = {}
         for base in exog_lag_bases:
             if base in policy_only_carries:
@@ -3329,29 +3380,30 @@ def _compile_scan_panel(
         )
         rate_clip_set = set(rate_clip_vars)
         observed_carry_nodes: dict[str, Any] = {}
+        gaps: dict[str, Any] = {}
+        gap_indices: dict[str, tuple[np.ndarray, ...]] = {}
         for var in observed_carry_vars:
-            if var in data_sorted.columns:
+            if var in sparse_states:
+                observed_panel = np.ma.getdata(sparse_panel_data[var])
+            elif var in data_sorted.columns:
                 observed_panel = _reshape_to_panel(data_sorted, var, n_units, n_times)
             else:
                 observed_panel = np.full((n_times, n_units), np.nan, dtype="float64")
-            # Deliberately a plain ``pytensor.shared``, not ``pm.Data``: the
-            # scan step (``pt.switch(pt.isnan(obs_state), sampled, obs)``,
-            # below) depends on NaN passing through untouched to mark
-            # missing carry values that should fall back to the model's own
-            # simulated state. ``pm.Data`` auto-converts any NaN-containing
-            # array to a masked array and then unconditionally raises
-            # ``NotImplementedError`` on masked/NaN input -- it assumes NaN
-            # always means "trigger auto-imputation on an observed
-            # likelihood", which is not what this internal carry node does.
-            # That made *any* NaN in a variable used as its own lag (e.g.
-            # ``y ~ lag(y)``) crash model construction outright, even though
-            # the masked-likelihood path below is fully equipped to handle
-            # it. This node is never looked up by name or swapped via
-            # ``pm.set_data`` (unlike the exogenous ``pm.Data`` nodes), so a
-            # plain shared variable is a safe substitute.
-            observed_carry_nodes[var] = pytensor.shared(
+            # pm.Data cannot store the NaN markers for simulated carry.
+            observed_panel = np.where(
+                np.isfinite(observed_panel), observed_panel, np.nan
+            )
+            observed = pytensor.shared(
                 observed_panel.astype("float64"), name=f"_obs_carry_{var}"
             )
+            if var in sparse_states:
+                mask = np.ma.getmaskarray(sparse_panel_data[var])
+                gap_indices[var] = np.nonzero(mask)
+                gaps[var] = _scan_gap_reference(
+                    var, families.get(var, "gaussian"), int(mask.sum())
+                )
+                observed = pt.set_subtensor(observed[gap_indices[var]], gaps[var])
+            observed_carry_nodes[var] = observed
 
         latent_innovation_nodes: dict[str, Any] = {}
         for var in stochastic_latent:
@@ -3361,9 +3413,13 @@ def _compile_scan_panel(
 
         carry_white_nodes: dict[str, Any] = {}
         for var in stochastic_carry_vars:
-            carry_white_nodes[var] = pm.Normal(
-                f"carry_innovations_{var}", mu=0, sigma=1, shape=(n_times, n_units)
-            )
+            name = f"carry_innovations_{var}"
+            if families.get(var) == "studentt":
+                carry_white_nodes[var] = pm.StudentT(
+                    name, nu=scan_model[f"nu_{var}"], shape=(n_times, n_units)
+                )
+            else:
+                carry_white_nodes[var] = pm.Normal(name, shape=(n_times, n_units))
 
         carry_residual_nodes = {
             var: sigma_rvs[var] * white
@@ -3933,32 +3989,39 @@ def _compile_scan_panel(
             elif var in block_outputs:
                 pm.Deterministic(var, block_outputs[var])
             else:
-                rv_kwargs: dict[str, Any]
-                if var in sparse_panel_data:
-                    rv_kwargs = {
-                        "observed": _observation_for_family(
-                            var, sparse_panel_data[var], family
-                        )
-                    }
-                else:
-                    rv_kwargs = {"shape": (n_times, n_units)}
-                if family == "bernoulli":
-                    pm.Bernoulli(var, p=mu_all, **rv_kwargs)
-                elif family == "poisson":
-                    pm.Poisson(var, mu=mu_all, **rv_kwargs)
-                elif family == "negbinomial":
-                    alpha_disp = scan_model[f"alpha_disp_{var}"]
-                    pm.NegativeBinomial(var, mu=mu_all, alpha=alpha_disp, **rv_kwargs)
-                elif family == "studentt":
-                    pm.StudentT(
-                        var,
-                        nu=scan_model[f"nu_{var}"],
-                        mu=mu_all,
-                        sigma=sigma_rvs[var],
-                        **rv_kwargs,
+                dist, mean_arg, kwargs = _scan_likelihood(
+                    var, family, scan_model, sigma_rvs
+                )
+                if var in sparse_states:
+                    # The conditional mean may depend on an earlier gap via
+                    # the scan. A reference RV supplies the centered gap value
+                    # without creating a cycle. Its density cancels here,
+                    # leaving the structural family density at that value.
+                    masked = sparse_panel_data[var]
+                    mask = np.ma.getmaskarray(masked)
+                    gap = gaps[var]
+                    gap_dist = dist.dist(
+                        **kwargs, **{mean_arg: mu_all[gap_indices[var]]}
+                    )
+                    pm.Potential(
+                        f"_gap_logp_{var}",
+                        pm.logp(gap_dist, gap) - pm.logp(gap, gap),
+                    )
+                    measured = dist(
+                        f"{var}_observed",
+                        **kwargs,
+                        **{mean_arg: mu_all[~mask]},
+                        observed=masked.compressed(),
+                    )
+                    replicated = pt.set_subtensor(carry_all[~mask], measured)
+                    pm.Deterministic(
+                        var, pt.switch(use_observed_carry, replicated, carry_all)
                     )
                 else:
-                    pm.Normal(var, mu=mu_all, sigma=sigma_rvs[var], **rv_kwargs)
+                    shape: dict[str, Any] = {"shape": (n_times, n_units)}
+                    if var in sparse_panel_data:
+                        shape = {"observed": sparse_panel_data[var]}
+                    dist(var, **kwargs, **{mean_arg: mu_all}, **shape)
 
     scan_model._pathmc_panel_scan = PanelScanInfo(
         sort_idx=sort_idx,
@@ -3968,6 +4031,12 @@ def _compile_scan_panel(
         unit_labels=units,
         time_values=time_values,
         gaussian_states=tuple(endo_keys) if coherent else (),
+        sparse_outcomes=tuple(sorted(sparse_panel_data)),
+        carry_noise=tuple(
+            rv.name
+            for nodes in (carry_white_nodes, discrete_uniform_nodes)
+            for rv in nodes.values()
+        ),
         initial_nodes=initial_nodes,
         initial_values=initial_values,
         exogenous=tuple(exog_keys),

@@ -24,6 +24,7 @@ import numpy as np
 import pandas as pd
 import pymc as pm
 import pytest
+import xarray as xr
 from pytensor.graph import ancestors
 from pytensor.graph.traversal import explicit_graph_inputs
 from scipy import stats
@@ -287,14 +288,158 @@ def test_panel_missing_gaussian_mediator_is_conditioned_on() -> None:
     assert "_obs_carry_M" in ancestor_names
 
     point = dict(pymc_model.initial_point())
-    point["beta_M"] = _set_beta(pymc_model, "M", {"Intercept": 0.0, "X": 0.0})
+    point["beta_M"] = _set_beta(pymc_model, "M", {"Intercept": 0.6, "X": 0.1})
     point["beta_Y"] = _set_beta(
-        pymc_model, "Y", {"Intercept": 0.0, "M": 1.0, "lag(X)": 0.0}
+        pymc_model, "Y", {"Intercept": 0.0, "M": 2.0, "lag(X)": 0.0}
     )
-    mu_y = _mu_at_point(pymc_model, "Y", point)
-    observed = np.isfinite(mediator.T)
-    np.testing.assert_allclose(mu_y[observed], mediator.T[observed])
-    # Missing cells fall back to the structural mean. A mean plug-in is 0
-    # on the measured cells too, which is the failure this rejects.
-    np.testing.assert_allclose(mu_y[~observed], 0.0)
-    assert np.max(np.abs(mu_y[observed])) > 0
+    point["M_unobserved"] = np.array([0.0, 0.0])
+    expected = np.nan_to_num(mediator.T)
+    np.testing.assert_allclose(_mu_at_point(pymc_model, "Y", point), 2 * expected)
+
+    mark = ~np.isfinite(mediator.T)
+    point["M_unobserved"] = np.array([1.0, -1.5])
+    expected[mark] = point["M_unobserved"]
+    np.testing.assert_allclose(_mu_at_point(pymc_model, "Y", point), 2 * expected)
+    np.testing.assert_allclose(_eval(pymc_model, pymc_model["M"], point), expected)
+    np.testing.assert_allclose(
+        _mu_at_point(pymc_model, "M", point),
+        0.6 + 0.1 * data.X.to_numpy().reshape(2, 4).T,
+    )
+
+
+@pytest.mark.parametrize(
+    "family", ["gaussian", "studentt", "bernoulli", "poisson", "negbinomial"]
+)
+def test_panel_shared_gap_and_joint_likelihood(family: str) -> None:
+    continuous = family in ("gaussian", "studentt")
+    values = np.array([[np.nan, np.nan, 1.0, np.inf], [1.0, 0.0, 1.0, 0.0]])
+    x = np.arange(8, dtype=float).reshape(2, 4) / 10
+    y = (x + 0.2).T
+    model = pathmc.model(
+        "M ~ X + lag(M)\nY ~ M + lag(M)",
+        data=_panel({"X": x, "M": values, "Y": y.T}),
+        panel={"unit": "unit", "time": "time"},
+        families={"M": family, "Y": "studentt"},
+    ).pymc_model
+
+    point = dict(model.initial_point())
+    point["beta_M"] = _set_beta(
+        model, "M", {"Intercept": -0.2, "X": 0.3, "lag(M)": 0.2}
+    )
+    point["beta_Y"] = _set_beta(
+        model, "Y", {"Intercept": 0.3, "M": 1.5, "lag(M)": -0.4}
+    )
+    point["M_unobserved"] = (
+        np.array([0.7, -1.5, 0.2]) if continuous else np.array([1, 0, 1])
+    )
+    point["sigma_Y_log__"] = np.log(0.65)
+    nu_y = 6.0
+    point[model.rvs_to_values[model["nu_Y"]].name] = np.asarray(
+        model.rvs_to_transforms[model["nu_Y"]].forward(nu_y).eval()
+    )
+
+    completed = values.T.copy()
+    completed[~np.isfinite(completed)] = point["M_unobserved"]
+    lagged = np.concatenate([np.nan_to_num(values.T[:1]), completed[:-1]])
+    mu_m = -0.2 + 0.3 * x.T + 0.2 * lagged
+    mu_y = 0.3 + 1.5 * completed - 0.4 * lagged
+    if continuous:
+        point["sigma_M_log__"] = np.log(0.4)
+    if family == "gaussian":
+        m_logp = stats.norm.logpdf(completed, loc=mu_m, scale=0.4)
+        response = mu_m
+    elif family == "studentt":
+        nu = 4.5
+        point[model.rvs_to_values[model["nu_M"]].name] = np.asarray(
+            model.rvs_to_transforms[model["nu_M"]].forward(nu).eval()
+        )
+        m_logp = stats.t.logpdf(completed, nu, loc=mu_m, scale=0.4)
+        response = mu_m
+    elif family == "bernoulli":
+        response = 1 / (1 + np.exp(-mu_m))
+        m_logp = stats.bernoulli.logpmf(completed, response)
+    elif family == "poisson":
+        response = np.exp(mu_m)
+        m_logp = stats.poisson.logpmf(completed, response)
+    else:
+        alpha = 2.0
+        point["alpha_disp_M_log__"] = np.log(alpha)
+        response = np.exp(mu_m)
+        m_logp = stats.nbinom.logpmf(completed, alpha, alpha / (alpha + response))
+    y_logp = stats.t.logpdf(y, nu_y, loc=mu_y, scale=0.65)
+
+    states = model.replace_rvs_by_values([
+        model[name] for name in ("M", "mu_M", "mu_Y")
+    ])
+    logp = model.logp(
+        vars=[
+            model[name] for name in ("M_observed", "M_unobserved", "_gap_logp_M", "Y")
+        ]
+    )
+    evaluate = model.compile_fn(
+        [*states, logp],
+        inputs=model.value_vars,
+        on_unused_input="ignore",
+        mode="FAST_COMPILE",
+    )
+    m_actual, mu_m_actual, mu_y_actual, logp_actual = evaluate(point)
+    np.testing.assert_allclose(m_actual, completed)
+    np.testing.assert_allclose(mu_m_actual, response, atol=1e-12)
+    np.testing.assert_allclose(mu_y_actual, mu_y)
+    assert logp_actual == pytest.approx((m_logp + y_logp).sum())
+
+
+@pytest.mark.parametrize("panel", [False, True])
+def test_predictive_do_resamples_sparse_mediator(panel: bool) -> None:
+    x = np.linspace(0, 2, 8).reshape(2, 4)
+    m = x.copy()
+    m[:, 1] = np.nan
+    if panel:
+        data = _panel({"X": x, "M": m, "Y": x})
+        model = pathmc.model(
+            "M ~ X\nY ~ M + lag(M)",
+            data=data,
+            panel={"unit": "unit", "time": "time"},
+            families={"M": "studentt"},
+        )
+    else:
+        data = pd.DataFrame({"X": x.ravel(), "M": m.ravel(), "Y": x.ravel()})
+        model = pathmc.model("M ~ X\nY ~ M", data=data)
+
+    pymc_model = model.pymc_model
+    draw_params = {
+        "beta_M": _set_beta(pymc_model, "M", {"X": 2.0}),
+        "beta_Y": _set_beta(pymc_model, "Y", {"M": 3.0}),
+        "sigma_M": np.asarray(1e-5),
+        "sigma_Y": np.asarray(1e-5),
+        "M_unobserved": np.full(2, -100.0),
+    }
+    if panel:
+        draw_params["nu_M"] = np.asarray(4.0)
+        draw_params["carry_innovations_M"] = np.full((4, 2), 100_000.0)
+    dataset = xr.Dataset({
+        name: (
+            ("chain", "draw", *(f"{name}_dim_{axis}" for axis in range(value.ndim))),
+            np.broadcast_to(value, (1, 3, *value.shape)),
+        )
+        for name, value in draw_params.items()
+    })
+    model._idata = xr.DataTree.from_dict({"posterior": dataset})
+    predictions = model.do(
+        set={"X": 1.5},
+        kind="predictive",
+        simulate_over="time" if panel else None,
+        random_seed=19,
+    ).dataset
+    np.testing.assert_allclose(predictions["M"], 3.0, atol=0.001)
+    np.testing.assert_allclose(predictions["Y"], 9.0, atol=0.001)
+    if panel:
+        forecast = model.predict(
+            one_step_ahead=False, extend_inferencedata=False, random_seed=19
+        ).posterior_predictive
+        np.testing.assert_allclose(
+            forecast["M"], np.broadcast_to(2 * x.T, (1, 3, 4, 2)), atol=0.001
+        )
+        np.testing.assert_allclose(
+            forecast["Y"], np.broadcast_to(6 * x.T, (1, 3, 4, 2)), atol=0.001
+        )
