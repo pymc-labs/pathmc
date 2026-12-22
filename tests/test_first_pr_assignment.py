@@ -17,8 +17,11 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
+import shutil
 import subprocess
 import sys
+from textwrap import dedent
 from pathlib import Path
 
 import pytest
@@ -394,3 +397,128 @@ def test_workflow_reads_association_from_the_pull_request_api() -> None:
         REPO_ROOT / ".github" / "workflows" / "pr-closing-issue-labels.yml"
     ).read_text(encoding="utf-8")
     assert "spam?" in sync.split("exclude:", 1)[1].split("respect_unlabeled:", 1)[0]
+
+
+@pytest.mark.parametrize(
+    ("scenario", "flag"),
+    [
+        ("earlier-closed-pr", False),
+        ("triage-role", False),
+        ("member-association", False),
+        ("new-and-assigned", False),
+        ("new-and-unassigned", True),
+        ("history-unavailable", False),
+    ],
+)
+def test_workflow_checks_history_before_applying_triage(
+    tmp_path: Path, scenario: str, flag: bool
+) -> None:
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js is required to execute the workflow script")
+
+    workflow = REPO_ROOT / ".github" / "workflows" / "first-pr-assignment.yml"
+    script = dedent(workflow.read_text(encoding="utf-8").split("script: |\n", 1)[1])
+    runner = r"""
+        const assert = require('node:assert/strict');
+        const {readFileSync} = require('node:fs');
+        const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+        const run = new AsyncFunction(
+          'require', 'github', 'context', 'core', readFileSync(0, 'utf8'),
+        );
+        const [scenario, flag] = process.argv.slice(1);
+        const author = {login: 'NathanielF', id: 10588167};
+        const number = 775;
+        const repo = {owner: 'pymc-labs', repo: 'pathmc'};
+        const thread = {...repo, issue_number: number};
+        const context = {
+          repo, actor: author.login,
+          payload: {pull_request: {
+            number, user: author,
+            body: scenario === 'new-and-assigned' ? 'Fixes #193' : 'Closes #ISSUE',
+          }},
+        };
+        const labels = [];
+        const comments = [];
+        const issues = {
+          listForRepo: Symbol('listForRepo'),
+          listComments: Symbol('listComments'),
+          async get() { return {data: {assignees: [author]}}; },
+          async getLabel() {},
+          async addLabels(args) { labels.push(args); },
+          async createComment(args) { comments.push(args); },
+        };
+        const pulls = {
+          listCommits: Symbol('listCommits'),
+          async get() {
+            const association = scenario === 'member-association' ? 'MEMBER' : 'NONE';
+            return {data: {author_association: association}};
+          },
+        };
+        const repos = {
+          async getCollaboratorPermissionLevel(args) {
+            assert.deepEqual(args, {...repo, username: author.login});
+            const role = scenario === 'triage-role' ? 'triage' : 'read';
+            return {data: {permission: 'read', role_name: role}};
+          },
+        };
+        const github = {
+          rest: {issues, pulls, repos},
+          async paginate(method, args) {
+            if (method === issues.listForRepo) {
+              assert.deepEqual(args, {
+                ...repo, creator: author.login, state: 'all', per_page: 100,
+              });
+              if (scenario === 'history-unavailable') throw new Error('HTTP 503');
+              if (scenario === 'earlier-closed-pr') {
+                return [
+                  {number, user: author, pull_request: {}},
+                  {number: 774, user: author, state: 'closed', pull_request: {}},
+                ];
+              }
+              return [
+                {number: 100, user: author},
+                {number: 200, user: {id: 999}, pull_request: {}},
+                {number, user: author, pull_request: {}},
+                {number: 776, user: author, pull_request: {}},
+              ];
+            }
+            if (method === pulls.listCommits) {
+              assert.notEqual(scenario, 'earlier-closed-pr');
+              return [];
+            }
+            assert.equal(method, issues.listComments);
+            return [];
+          },
+        };
+        const core = {info() {}, setFailed(message) { assert.fail(message); }};
+        (async () => {
+          const execute = run(require, github, context, core);
+          if (scenario === 'history-unavailable') {
+            await assert.rejects(execute, /503/);
+          } else {
+            await execute;
+          }
+          assert.deepEqual(labels, flag === 'true' ? [{...thread, labels: ['spam?']}] : []);
+          assert.equal(comments.length, labels.length);
+          if (comments.length) {
+            assert.equal(comments[0].issue_number, number);
+            assert.match(comments[0].body, /<!-- pathmc-first-pr-assignment -->/);
+          }
+        })().catch((error) => { console.error(error); process.exitCode = 1; });
+    """
+    env = {
+        **os.environ,
+        "PATH": os.pathsep.join((str(Path(sys.executable).parent), os.environ["PATH"])),
+        "GITHUB_WORKSPACE": str(REPO_ROOT),
+        "RUNNER_TEMP": str(tmp_path),
+    }
+    result = subprocess.run(
+        [node, "-e", runner, scenario, json.dumps(flag)],
+        input=script,
+        env=env,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
