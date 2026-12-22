@@ -1600,16 +1600,9 @@ def _residual_predictive_sample_kwargs(
     intervened: dict[str, float | np.ndarray],
     deterministic_latents: set[str],
 ) -> dict[str, Any]:
-    """Resample residual-block joints and keep noisy descendant draws.
-
-    The estimation model observes block members, so predictive ``do()``
-    samples a generative sibling. Those joints, and any non-intervened
-    endogenous free RVs, must be listed in ``sample_vars``: a posterior
-    that already contains them would otherwise freeze the estimation draws.
-    ``var_names`` keeps the noisy block slices in the posterior predictive.
-    """
+    """Request fresh endogenous draws from a row-wise generative sibling."""
     joint_names = set(getattr(gen_model, "_pathmc_block_joint_rvs", ()))
-    if not joint_names:
+    if not getattr(gen_model, "_pathmc_unconditioned_outcomes", False):
         return {}
     free_names = {rv.name for rv in do_model.free_RVs}
     endogenous_rvs = graph_info.endogenous - deterministic_latents
@@ -2083,28 +2076,14 @@ def _panel_predictive_sample_kwargs(
     graph_info: GraphInfo,
     set: dict[str, float | np.ndarray],
     released: Collection[str] = (),
+    sparse_outcomes: tuple[str, ...] = (),
+    carry_noise: tuple[str, ...] = (),
 ) -> dict[str, Any]:
-    """Keyword args for ``sample_posterior_predictive`` on intervened scan panels.
-
-    Masked panel outcomes split into ``{var}_observed`` and
-    ``{var}_unobserved`` free RVs. After ``pm.do()`` changes upstream
-    nodes, PyMC freezes the unobserved imputations unless they are listed
-    in ``sample_vars``. We resample every ``*_unobserved`` imputation RV in
-    the do-model, not only those downstream of the intervention, so
-    predictive draws stay consistent with the intervened generative graph.
-    Requesting only ``sample_vars`` drops the merged outcome from
-    ``posterior_predictive``, so ``var_names`` must name the non-latent
-    endogenous variables we still read from the PPC output, including any
-    ``released`` intervention (NaN-padded, so read on its released steps).
-    Latents not in ``set`` are excluded from ``var_names`` and recovered through
-    ``compute_deterministics`` with the fitted posterior (including
-    ``innovations_{var}`` for stochastic latents), not fresh process noise.
-    """
-    if not set:
+    """Keep scan outcomes in the output when refreshing their process noise."""
+    if not sparse_outcomes:
         return {}
-    unobs = [rv.name for rv in do_model.free_RVs if rv.name.endswith("_unobserved")]
-    if not unobs:
-        return {}
+    free_names = {rv.name for rv in do_model.free_RVs}
+    sample_vars = sorted({*carry_noise, *sparse_outcomes} & free_names)
     var_names = [
         var
         for var in graph_info.topological_order
@@ -2113,8 +2092,8 @@ def _panel_predictive_sample_kwargs(
         and var not in graph_info.latent
     ]
     if not var_names:
-        return {"sample_vars": unobs}
-    return {"sample_vars": unobs, "var_names": var_names}
+        return {"sample_vars": sample_vars}
+    return {"sample_vars": sample_vars, "var_names": var_names}
 
 
 def _simulation_labels(innovations: xr.Dataset | None) -> tuple[Any, ...] | None:
@@ -2690,7 +2669,12 @@ def run_do_panel_unified(
                     progressbar=False,
                     random_seed=random_seed,
                     **_panel_predictive_sample_kwargs(
-                        do_model, graph_info, set, released
+                        do_model,
+                        graph_info,
+                        set,
+                        released,
+                        sparse_outcomes=scan_info.sparse_outcomes,
+                        carry_noise=scan_info.carry_noise,
                     ),
                 )
 
@@ -2713,6 +2697,7 @@ def run_do_panel_unified(
     time_idx = (
         np.array(scan_info.time_values) if scan_info.time_values else np.arange(n_times)
     )
+    sampled = ppc.children.get("posterior_predictive")
     predictive_vars: dict[str, xr.DataArray] = {}
 
     for var in graph_info.topological_order:
@@ -2723,8 +2708,8 @@ def run_do_panel_unified(
             filled = _panel_unspecified_exog(var, ones, data, scaling_factors)
             if filled is not None:
                 predictive_vars[var] = filled
-        elif var in ppc.posterior_predictive:
-            recovered = ppc.posterior_predictive[var]
+        elif sampled is not None and var in sampled:
+            recovered = sampled[var]
         elif latent_det is not None and (
             (var if var in stochastic_latent else f"mu_{var}") in latent_det
         ):

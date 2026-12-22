@@ -639,7 +639,7 @@ class PathModel:
         self._query_cache.clear()
         _reject_within_block_directed_edges(self._spec, caller="model")
         # Drop any generative sibling; it must be rebuilt against this compile.
-        self._residual_predictive_model = None
+        self._predictive_model = None
         self._prior_predictive_model = None
         self._gen_model = compile_to_pymc(
             self._spec,
@@ -669,7 +669,7 @@ class PathModel:
             if var in block_vars:
                 continue
             if var not in self._latent and var in self._data.columns:
-                if np.isnan(np.asarray(self._data[var].to_numpy(), dtype=float)).any():
+                if not np.isfinite(self._data[var].to_numpy().astype(float)).all():
                     continue
                 family = self._families.get(var, "gaussian")
                 vals = self._data[var].to_numpy()
@@ -970,6 +970,13 @@ class PathModel:
         -------
         xarray.DataTree
             Prior predictive samples.
+
+        Notes
+        -----
+        For a temporal panel, prior predictive gap draws are sliced from the
+        generated outcome trajectories. Use this method for those draws.
+        The fitting graph exposed by ``pymc_model`` uses a conditional density
+        for gaps, which PyMC's direct forward sampler ignores.
         """
         self._require_data("sample_prior_predictive")
         assert self._gen_model is not None
@@ -999,6 +1006,10 @@ class PathModel:
                 self._prior_predictive_model = prior_model
             self._sync_predictive_shared(prior_model)
             sampling_model = prior_model
+        scan_info = getattr(sampling_model, "_pathmc_panel_scan", None)
+        if scan_info is not None and scan_info.sparse_outcomes:
+            sampling_model = self._predictive_gen_model()
+
         # Prior predictive is free-running by definition: the scan must carry
         # its own simulated previous values, never the observed ones. The
         # generative model can be the same object as the observation model
@@ -1217,8 +1228,8 @@ class PathModel:
             Categorical columns are encoded with the fitted level order and
             reference; unseen levels raise a clear error.
         one_step_ahead : bool
-            Only meaningful for panel models with a lagged endogenous
-            term such as ``y ~ lag(y)``. When ``True`` (default) each
+            Applies to panel models with temporal predictors such as
+            ``lag()`` or ``adstock()``. When ``True`` (default) each
             time step conditions on the *observed* previous value, so
             the predictions are one-step-ahead forecasts — the posterior
             predictive distribution that matches the likelihood the
@@ -1226,8 +1237,9 @@ class PathModel:
             predictive check. When ``False`` the recursion is free-running:
             step *t* conditions on the model's own simulated value at
             *t-1*, giving a multi-step trajectory whose uncertainty
-            compounds over time. Ignored for models without a lagged
-            endogenous term, where the two are identical.
+            compounds over time. With partially measured parents, one-step
+            forecasts use the observed values and posterior imputations.
+            Free-running forecasts generate new parent trajectories.
             Scan residual blocks jointly sample their original outcome names.
             One-step means use observed current parents and lag history; free
             trajectories propagate the same realized correlated states to
@@ -1270,25 +1282,30 @@ class PathModel:
             with self._pymc_model, _observed_carry(self._pymc_model, one_step_ahead):
                 if (
                     scan_info is not None
-                    and scan_info.gaussian_states
+                    and (scan_info.gaussian_states or scan_info.sparse_outcomes)
                     and not one_step_ahead
                 ):
-                    assert self._gen_model is not None
+                    generative_model = self._predictive_gen_model()
+                    generative_scan = generative_model._pathmc_panel_scan
                     if kwargs.get("var_names") is None:
-                        kwargs["var_names"] = list(scan_info.gaussian_states)
+                        kwargs["var_names"] = [
+                            r.lhs
+                            for r in self._spec.regressions
+                            if r.lhs not in self._latent
+                        ]
                     requested = kwargs.pop("sample_vars", []) or []
                     if isinstance(requested, str):
                         requested = [requested]
+                    free_names = {rv.name for rv in generative_model.free_RVs}
+                    # A fitted imputation can define a same-named deterministic
+                    # for a newly generated outcome.
+                    sparse_rvs = free_names & set(generative_scan.sparse_outcomes)
                     kwargs["sample_vars"] = sorted(
-                        set(requested)
-                        | {
-                            f"carry_innovations_{var}"
-                            for var in scan_info.gaussian_states
-                        }
+                        set(requested) | set(generative_scan.carry_noise) | sparse_rvs
                     )
-                    with _forced_generative_carry(self._gen_model):
+                    with _forced_generative_carry(generative_model):
                         prediction_model = pm.do(
-                            self._gen_model,
+                            generative_model,
                             {
                                 name: self._pymc_model[name].get_value()
                                 for name in scan_info.exogenous
@@ -1869,21 +1886,24 @@ class PathModel:
             setter(value)
 
     def _predictive_gen_model(self) -> pm.Model:
-        """Return the model predictive ``do()`` should sample.
+        """Return the generative model for forward sampling.
 
-        Residual-block members are observed on the estimation model, so its
-        free RVs are noise-free and descendant predictive draws omit upstream
-        residual noise. A generative sibling keeps those members as slices of
-        a free joint. Models without ``~~`` keep using the estimation model.
+        A generative sibling samples a new outcome on every row and
+        transports its realized state to children of a partially measured
+        parent. Row-wise residual blocks also share one generative draw.
         """
         assert self._gen_model is not None
         assert self._data is not None
-        if (
-            not self._graph_info.residual_blocks
-            or getattr(self._gen_model, "_pathmc_panel_scan", None) is not None
+        scan = getattr(self._gen_model, "_pathmc_panel_scan", None)
+        if scan is not None:
+            if scan.gaussian_states or not scan.sparse_outcomes:
+                return self._gen_model
+        elif not (
+            self._graph_info.residual_blocks
+            or bool(getattr(self._gen_model, "_pathmc_sparse_outcomes", ()))
         ):
             return self._gen_model
-        sibling = getattr(self, "_residual_predictive_model", None)
+        sibling = getattr(self, "_predictive_model", None)
         if sibling is None:
             sibling = compile_to_pymc(
                 self._spec,
@@ -1896,8 +1916,9 @@ class PathModel:
                 graph_info=self._graph_info,
                 priors=self._priors,
                 generative=True,
+                initial=self._initial_internal,
             )
-            self._residual_predictive_model = sibling
+            self._predictive_model = sibling
         self._sync_predictive_shared(sibling)
         return sibling
 
@@ -2302,7 +2323,7 @@ class PathModel:
         )
 
     def _compile_initial_override(
-        self, normalized: Mapping[str, xr.DataArray]
+        self, normalized: Mapping[str, xr.DataArray], *, generative: bool = False
     ) -> pm.Model:
         """Compile a throwaway scan model with overridden pre-sample states.
 
@@ -2325,7 +2346,7 @@ class PathModel:
             latent=self._latent,
             graph_info=self._graph_info,
             priors=self._priors,
-            generative=False,
+            generative=generative,
             initial=arrays,
         )
 
@@ -2561,14 +2582,22 @@ class PathModel:
                     list(self._graph_info.topological_order),
                     scaling_factors=self._scaling_factors,
                 )
-                exec_model = self._gen_model
-                exec_scan = scan_info
+                exec_model = (
+                    self._predictive_gen_model()
+                    if kind == "predictive"
+                    else self._gen_model
+                )
+                exec_scan = exec_model._pathmc_panel_scan
                 seam_initial = None
                 if normalized_initial is not None:
                     if scan_info.gaussian_states and kind == "predictive":
                         seam_initial = normalized_initial
                     else:
-                        exec_model = self._compile_initial_override(normalized_initial)
+                        exec_model = self._compile_initial_override(
+                            normalized_initial,
+                            generative=kind == "predictive"
+                            and bool(scan_info.sparse_outcomes),
+                        )
                         exec_scan = exec_model._pathmc_panel_scan
                 result = run_do_panel_unified(
                     gen_model=exec_model,
@@ -2597,7 +2626,11 @@ class PathModel:
                         list(self._graph_info.topological_order),
                     )
                     result = run_do_static_panel(
-                        gen_model=self._gen_model,
+                        gen_model=(
+                            self._predictive_gen_model()
+                            if kind == "predictive"
+                            else self._gen_model
+                        ),
                         graph_info=self._graph_info,
                         idata=idata,
                         data=self._data,
