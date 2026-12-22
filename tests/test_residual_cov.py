@@ -136,6 +136,178 @@ class TestBlockMemberDualWiring:
         assert "mu_M1" not in named_ancestors(y_likelihood_mu)
         assert "mu_M2" not in named_ancestors(y_likelihood_mu)
 
+    def test_block_joint_scores_observed_mediator_values(self):
+        """The fitted block likelihood uses the measured parent, not its mean."""
+        data = pd.DataFrame({
+            "X": [0.0, 1.0, 2.0, 3.0],
+            "M": [3.0, -2.0, 4.0, -1.0],
+            "Y1": [0.2, -0.4, 0.8, 0.1],
+            "Y2": [-0.1, 0.5, 0.3, -0.2],
+        })
+        model = pathmc.model(
+            "M ~ X\nY1 ~ M + X\nY2 ~ M + X\nY1 ~~ Y2", data=data
+        ).pymc_model
+        point = model.initial_point()
+        likelihood = model.compile_logp(vars=[model["Y1_Y2_obs"]], sum=False)
+
+        # Identity residual covariance: the independent Gaussian oracle is
+        # evaluated at two coefficient allocations with very different means.
+        centers_m = np.column_stack([3.0 * data["M"], np.zeros(len(data))])
+        centers_x = np.column_stack([3.0 * data["X"], np.zeros(len(data))])
+        observed = data[["Y1", "Y2"]].to_numpy()
+
+        def gaussian_logp(center: np.ndarray) -> float:
+            residual = observed - center
+            return float(-0.5 * np.sum(residual**2) - len(data) * np.log(2 * np.pi))
+
+        point_m = point.copy()
+        point_m["beta_Y1"] = np.array([0.0, 3.0, 0.0])
+        score_m = float(np.sum(likelihood(point_m)))
+        point_x = point.copy()
+        point_x["beta_Y1"] = np.array([0.0, 0.0, 3.0])
+        score_x = float(np.sum(likelihood(point_x)))
+
+        assert score_m == pytest.approx(gaussian_logp(centers_m))
+        assert score_x == pytest.approx(gaussian_logp(centers_x))
+        assert score_m != pytest.approx(score_x)
+
+    def test_block_joint_uses_observed_bernoulli_parent(self):
+        data = pd.DataFrame({
+            "X": [0.0, 1.0, 2.0, 3.0],
+            "B": [0.0, 1.0, 0.0, 1.0],
+            "Y1": [0.2, -0.4, 0.8, 0.1],
+            "Y2": [-0.1, 0.5, 0.3, -0.2],
+        })
+        model = pathmc.model(
+            "B ~ X\nY1 ~ B\nY2 ~ B\nY1 ~~ Y2",
+            data=data,
+            families={"B": "bernoulli"},
+        ).pymc_model
+        point = model.initial_point()
+        point["beta_Y1"] = np.array([0.0, 2.0])
+        likelihood = model.compile_logp(vars=[model["Y1_Y2_obs"]], sum=False)
+        actual = float(np.sum(likelihood(point)))
+        observed = data[["Y1", "Y2"]].to_numpy()
+        center = np.column_stack([2.0 * data["B"], np.zeros(len(data))])
+        residual = observed - center
+        expected = -0.5 * np.sum(residual**2) - len(data) * np.log(2 * np.pi)
+        assert actual == pytest.approx(expected)
+
+    def test_block_joint_uses_observed_and_imputed_parent_values(self):
+        data = pd.DataFrame({
+            "X": [0.0, 1.0, 2.0, 3.0],
+            "M": [1.0, np.nan, -2.0, 0.5],
+            "Y1": [0.2, -0.4, 0.8, 0.1],
+            "Y2": [-0.1, 0.5, 0.3, -0.2],
+        })
+        model = pathmc.model("M ~ X\nY1 ~ M\nY2 ~ M\nY1 ~~ Y2", data=data).pymc_model
+        point = model.initial_point()
+        missing_name = next(name for name in point if name.startswith("M_unobserved"))
+        point["beta_Y1"] = np.array([0.0, 2.0])
+        likelihood = model.compile_logp(vars=[model["Y1_Y2_obs"]], sum=False)
+        observed = data[["Y1", "Y2"]].to_numpy()
+
+        def oracle(imputed: float) -> float:
+            parent = np.array([1.0, imputed, -2.0, 0.5])
+            residual = observed - np.column_stack([2.0 * parent, np.zeros(4)])
+            return float(-0.5 * np.sum(residual**2) - 4 * np.log(2 * np.pi))
+
+        low = point.copy()
+        low[missing_name] = np.array([-1.0])
+        high = point.copy()
+        high[missing_name] = np.array([2.0])
+        score_low = float(np.sum(likelihood(low)))
+        score_high = float(np.sum(likelihood(high)))
+        assert score_low == pytest.approx(oracle(-1.0))
+        assert score_high == pytest.approx(oracle(2.0))
+        assert score_low != pytest.approx(score_high)
+
+    def test_downstream_block_conditions_on_upstream_block_observations(self):
+        data = pd.DataFrame({
+            "X": [0.0, 1.0, 2.0],
+            "A1": [2.0, -1.0, 3.0],
+            "A2": [0.2, 0.3, -0.1],
+            "B1": [0.1, 0.2, 0.3],
+            "B2": [-0.2, 0.4, -0.1],
+        })
+        model = pathmc.model(
+            "A1 ~ X\nA2 ~ X\nB1 ~ A1\nB2 ~ A1\nA1 ~~ A2\nB1 ~~ B2",
+            data=data,
+        ).pymc_model
+        point = model.initial_point()
+        point["beta_B1"] = np.array([0.0, 2.0])
+        actual = float(
+            np.sum(model.compile_logp(vars=[model["B1_B2_obs"]], sum=False)(point))
+        )
+        observed = data[["B1", "B2"]].to_numpy()
+        center = np.column_stack([2.0 * data["A1"], np.zeros(len(data))])
+        residual = observed - center
+        expected = -0.5 * np.sum(residual**2) - len(data) * np.log(2 * np.pi)
+        assert actual == pytest.approx(expected)
+
+    def test_incomplete_upstream_block_parent_keeps_structural_fallback(self):
+        """Partial upstream blocks keep their prior structural-center behavior."""
+        data = pd.DataFrame({
+            "X": [0.0, 1.0, 2.0],
+            "A1": [2.0, np.nan, 3.0],
+            "A2": [0.2, 0.3, -0.1],
+            "B1": [0.1, 0.2, 0.3],
+            "B2": [-0.2, 0.4, -0.1],
+        })
+        model = pathmc.model(
+            "A1 ~ X\nA2 ~ X\nB1 ~ A1\nB2 ~ A1\nA1 ~~ A2\nB1 ~~ B2",
+            data=data,
+        ).pymc_model
+        point = model.initial_point()
+        point["beta_A1"] = np.array([0.0, 1.0])
+        point["beta_B1"] = np.array([0.0, 2.0])
+        likelihood = model.compile_logp(vars=[model["B1_B2_obs"]], sum=False)
+        actual = float(np.sum(likelihood(point)))
+
+        observed = data[["B1", "B2"]].to_numpy()
+        # Incomplete block parents keep the existing structural fallback for
+        # the entire predictor column; this task does not schedule joint-level
+        # imputations for an upstream residual block.
+        center = np.column_stack([2.0 * data["X"], np.zeros(len(data))])
+        residual = observed - center
+        expected = -0.5 * np.sum(residual**2) - len(data) * np.log(2 * np.pi)
+        assert actual == pytest.approx(expected)
+
+    def test_prior_predictive_is_invariant_to_measured_upstream_block_values(self):
+        x = np.arange(3.0)
+
+        def prior_predictive(a: list[float]):
+            data = pd.DataFrame({
+                "X": x,
+                "A": a,
+                "C": [0.1, -0.2, 0.3],
+                "Y": [0.1, 0.2, 0.3],
+                "Z": [-0.1, 0.1, -0.2],
+            })
+            model = pathmc.model(
+                "A ~ 0 + 1*X\nC ~ 0 + 0*X\nY ~ 0 + 2*A\nZ ~ 0 + 0*A\nA ~~ C\nY ~~ Z",
+                data=data,
+            )
+            return model.sample_prior_predictive(
+                var_names=["Y_Z_obs"], draws=40, random_seed=8
+            )
+
+        original = prior_predictive([3.0, -4.0, 6.0])
+        changed = prior_predictive([10.0, 3.0, 13.0])
+
+        assert set(original.children) == set(changed.children)
+        assert {"prior", "prior_predictive", "observed_data"} <= set(original.children)
+        assert set(original.prior_predictive.data_vars) == {"Y_Z_obs"}
+        assert {"A_C_obs", "Y_Z_obs"} <= set(original.observed_data.data_vars)
+        np.testing.assert_array_equal(
+            original.prior_predictive["Y_Z_obs"].values,
+            changed.prior_predictive["Y_Z_obs"].values,
+        )
+        assert not np.array_equal(
+            original.observed_data["A_C_obs"].values,
+            changed.observed_data["A_C_obs"].values,
+        )
+
     def test_interaction_with_block_member_uses_observed_in_likelihood(self, rng):
         """Interaction terms on block members also resolve via observed data."""
         from pytensor.graph.traversal import ancestors

@@ -494,6 +494,10 @@ def frontdoor_identifiable(
     3. All backdoor paths from *mediator* to *outcome* are blocked by
        conditioning on *treatment*.
 
+    The treatment, mediator, and outcome must also be measured. A latent
+    role makes the front-door functional inestimable even when those path
+    conditions hold.
+
     This function checks the criterion on the DAG as represented in
     *graph_info*. If the estimation spec includes adjustment variables
     that create edges absent from the true causal DAG (e.g. including
@@ -541,6 +545,25 @@ def frontdoor_identifiable(
             f"outcome='{outcome}'."
         )
 
+    if treatment in graph_info.latent:
+        return (
+            False,
+            f"The front-door criterion needs a measured treatment. "
+            f"'{treatment}' is latent. Choose a measured treatment.",
+        )
+    if mediator in graph_info.latent:
+        return (
+            False,
+            f"The front-door criterion needs a measured mediator. "
+            f"'{mediator}' is latent. Choose a measured mediator.",
+        )
+    if outcome in graph_info.latent:
+        return (
+            False,
+            f"The front-door criterion needs a measured outcome. "
+            f"'{outcome}' is latent. Choose a measured outcome.",
+        )
+
     directed_paths = list(nx.all_simple_paths(dag, treatment, outcome))
     if not directed_paths:
         return (
@@ -560,7 +583,7 @@ def frontdoor_identifiable(
                 f"all directed paths to be fully mediated.",
             )
 
-    if not _blocks_all_backdoor_paths(dag, dag, treatment, mediator, set()):
+    if not _blocks_all_backdoor_paths(dag, treatment, mediator, set()):
         return (
             False,
             f"Condition 2 fails: there is an unblocked backdoor path from "
@@ -569,7 +592,7 @@ def frontdoor_identifiable(
             f"unconfounded.",
         )
 
-    if not _blocks_all_backdoor_paths(dag, dag, mediator, outcome, {treatment}):
+    if not _blocks_all_backdoor_paths(dag, mediator, outcome, {treatment}):
         return (
             False,
             f"Condition 3 fails: not all backdoor paths from '{mediator}' "
@@ -1039,7 +1062,6 @@ def test_implications(
 
 def _blocks_all_backdoor_paths(
     original_dag: nx.DiGraph,
-    mutilated_dag: nx.DiGraph,
     treatment: str,
     outcome: str,
     z: set[str],
