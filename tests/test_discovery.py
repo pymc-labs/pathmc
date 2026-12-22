@@ -790,6 +790,28 @@ def test_forbidden_nonedge_on_a_collider_still_orients_inward():
     )
 
 
+def test_fit_rejects_required_arrow_out_of_a_learned_collider():
+    df = _collider_at_b_df()
+    unconstrained = _make(target="B").fit(df, drivers=["A", "C"])
+    assert unconstrained.sep_sets[("A", "C")] == set()
+    assert unconstrained.get_directed_edges() == [("A", "B"), ("C", "B")]
+
+    constrained = _make(target="B", required_edges=[("B", "A")])
+    with pytest.raises(ValueError, match="no consistent DAG extension"):
+        constrained.fit(df, drivers=["A", "C"])
+
+
+def test_fit_rejects_required_arrows_into_a_learned_noncollider():
+    df = _mediator_with_child_df()
+    unconstrained = _make(target="Y").fit(df, drivers=["A", "B"])
+    assert unconstrained.sep_sets[("A", "B")] == {"Y"}
+    assert unconstrained.get_undirected_edges() == [("A", "Y"), ("B", "Y")]
+
+    constrained = _make(target="Y", required_edges=[("A", "Y"), ("B", "Y")])
+    with pytest.raises(ValueError, match="no consistent DAG extension"):
+        constrained.fit(df, drivers=["A", "B"])
+
+
 def test_fit_rejects_inconsistent_conservative_orientations():
     rng = np.random.default_rng(1)
     y = rng.normal(size=8000)

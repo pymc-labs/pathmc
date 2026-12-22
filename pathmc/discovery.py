@@ -700,11 +700,9 @@ class TBFPC:
         1. **Unshielded colliders.** For each unshielded triple
            ``x -- z -- y`` (``x`` and ``y`` non-adjacent), orient
            ``x -> z <- y`` when ``z`` is absent from the recorded separating
-           set of ``x`` and ``y``. A side already directed into ``z`` — a
-           ``required_edges`` arrow, for example — still belongs to the
-           triple. Each still-undirected side is oriented inward before
-           Meek's rules run; ``orient`` leaves an existing arrow alone, so a
-           required arrow is never reversed.
+           set of ``x`` and ``y``. Required arrows cannot reverse those
+           orientations or create a new collider when the recorded
+           separating set contains ``z``.
         2. **Meek rules R1-R4.** Propagate the forced orientations to a
            fixpoint without creating a cycle or a new collider.
 
@@ -761,23 +759,25 @@ class TBFPC:
                     return True
             return False
 
-        inward: dict[str, set[str]] = {n: set() for n in nodes}
-        for u, v in self._adj_undirected:
-            inward[u].add(v)
-            inward[v].add(u)
-        for u, v in self._adj_directed:
-            # u → v can be a collider side at v; an arrow out of v cannot.
-            inward[v].add(u)
+        neighbors: dict[str, set[str]] = {n: set() for n in nodes}
+        for u, v in self._adj_undirected | self._adj_directed:
+            neighbors[u].add(v)
+            neighbors[v].add(u)
 
         colliders: set[tuple[str, str]] = set()
+        noncolliders: list[tuple[str, str, str]] = []
         for z in nodes:
-            for x, y in it.combinations(sorted(inward[z]), 2):
+            for x, y in it.combinations(sorted(neighbors[z]), 2):
                 if adjacent(x, y):
                     continue  # shielded triple
                 sep = self.sep_sets.get(self._key(x, y))
-                if sep is not None and z not in sep:
+                if sep is None:
+                    continue
+                if z not in sep:
                     colliders.add((x, z))
                     colliders.add((y, z))
+                elif is_dir(x, z) or is_dir(y, z):
+                    noncolliders.append((x, z, y))
         orientation_error = (
             "The learned orientations have no consistent DAG extension. "
             "Check required_edges and forbidden_edges, or adjust "
@@ -787,6 +787,13 @@ class TBFPC:
             if (b, a) in self._adj_directed:
                 raise ValueError(orientation_error)
             orient(a, b)
+
+        for x, z, y in noncolliders:
+            # Only count colliders introduced by the background constraints.
+            if (x, z) in colliders and (y, z) in colliders:
+                continue
+            if is_dir(x, z) and is_dir(y, z):
+                raise ValueError(orientation_error)
 
         if not self._has_consistent_extension():
             raise ValueError(orientation_error)
