@@ -13,6 +13,11 @@ on:
 
 permissions: {}
 
+# Serialize runs for the same item so a replay can see the first welcome.
+concurrency:
+  group: welcome-${{ github.event.issue.number || github.event.pull_request.number }}
+  cancel-in-progress: false
+
 jobs:
   welcome:
     runs-on: ubuntu-latest
@@ -347,9 +352,24 @@ jobs:
               core.info(`No welcome comment: ${decision.reason}`);
               return;
             }
-            await github.rest.issues.createComment({
+            const thread = {
               owner: context.repo.owner,
               repo: context.repo.repo,
               issue_number: context.issue.number,
+            };
+            const comments = await github.paginate(github.rest.issues.listComments, {
+              ...thread,
+              per_page: 100,
+            });
+            const body = decision.body.trim();
+            if (comments.some((comment) =>
+              comment.user?.login === 'github-actions[bot]' &&
+              comment.body?.trim() === body
+            )) {
+              core.info('Welcome comment already exists.');
+              return;
+            }
+            await github.rest.issues.createComment({
+              ...thread,
               body: decision.body,
             });

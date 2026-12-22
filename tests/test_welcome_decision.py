@@ -20,6 +20,8 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -338,6 +340,91 @@ def test_bot_markers_match_the_workflow_skip(script_module) -> None:
     job_if = _workflow_text().split("if: >-", 1)[1].split("permissions:", 1)[0]
     for marker in script_module.BOT_ACTOR_MARKERS:
         assert f"contains(github.actor, '{marker}')" in job_if
+
+
+@pytest.mark.parametrize(
+    ("event", "item", "message"),
+    [
+        ("issues", "issue", "issue_message"),
+        ("pull_request_target", "pull_request", "pr_message"),
+    ],
+)
+def test_workflow_posts_only_one_welcome_across_replay(
+    tmp_path: Path, event: str, item: str, message: str
+) -> None:
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js is required to execute the workflow script")
+
+    workflow = _workflow_text()
+    env = {
+        **os.environ,
+        "PATH": os.pathsep.join((str(Path(sys.executable).parent), os.environ["PATH"])),
+        "TMPDIR": str(tmp_path),
+        "WELCOME_DECISION_PY": _literal_block(workflow, "WELCOME_DECISION_PY"),
+        "pr_message": _literal_block(workflow, "pr_message"),
+        "issue_message": _literal_block(workflow, "issue_message"),
+    }
+    runner = r"""
+        const assert = require('node:assert/strict');
+        const {readFileSync} = require('node:fs');
+        const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+        const run = new AsyncFunction(
+          'require', 'github', 'context', 'core', readFileSync(0, 'utf8'),
+        );
+        const [event, item, message] = process.argv.slice(1);
+        const actor = 'ada';
+        const number = 709;
+        const repo = {owner: 'pymc-labs', repo: 'pathmc'};
+        const context = {
+          repo, actor, eventName: event, issue: {number},
+          payload: {[item]: {user: {login: actor}}},
+        };
+        const body = process.env[message].replace('{actor}', actor);
+        const thread = {...repo, issue_number: number};
+        const bot = {login: 'github-actions[bot]'};
+        const comments = [
+          {user: bot, body: 'An unrelated policy comment.'},
+          {user: {login: actor}, body},
+        ];
+        const posts = [];
+        const issues = {
+          listForRepo: Symbol('listForRepo'),
+          listComments: Symbol('listComments'),
+          async createComment(args) {
+            posts.push(args);
+            comments.push({user: bot, body: '  ' + args.body + '\n'});
+          },
+        };
+        const github = {
+          rest: {issues},
+          async paginate(method, args) {
+            if (method === issues.listForRepo) {
+              assert.deepEqual(args, {...repo, creator: actor, state: 'all', per_page: 100});
+              return [{number, ...(item === 'pull_request' ? {pull_request: {}} : {})}];
+            }
+            assert.equal(method, issues.listComments);
+            assert.deepEqual(args, {...thread, per_page: 100});
+            return comments;
+          },
+        };
+        const core = {info() {}, setFailed(message) { assert.fail(message); }};
+        (async () => {
+          await run(require, github, context, core);
+          assert.deepEqual(posts, [{...thread, body}]);
+          await run(require, github, context, core);
+          assert.deepEqual(posts, [{...thread, body}]);
+        })().catch((error) => { console.error(error); process.exitCode = 1; });
+    """
+    result = subprocess.run(
+        [node, "-e", runner, event, item, message],
+        input=_literal_block(workflow, "script"),
+        env=env,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
 
 
 def test_embedded_copy_rejects_the_reported_history(tmp_path: Path) -> None:
