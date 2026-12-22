@@ -732,6 +732,7 @@ def compile_to_pymc(
             latent=latent,
             graph_info=graph_info,
             priors=priors,
+            generative=generative,
             coherent=generative
             and not latent
             and all(
@@ -2951,6 +2952,7 @@ def _compile_scan_panel(
     graph_info: GraphInfo,
     priors: dict[str, Any] | None = None,
     coherent: bool = False,
+    generative: bool = False,
     initial: Mapping[str, np.ndarray] | None = None,
     policy_plan: Any | None = None,
     policy_scaling: Any | None = None,
@@ -3055,7 +3057,8 @@ def _compile_scan_panel(
         for term in reg.terms
         for base in _scan_term_base_vars(term)
     }
-    sparse_states = set(sparse_panel_data) & predictor_names if not coherent else set()
+    sparse_states = set(sparse_panel_data) & predictor_names
+    fitted_gaps = set() if generative else sparse_states
 
     # --- coords ---
     coords: dict[str, Any] = {}
@@ -3308,7 +3311,7 @@ def _compile_scan_panel(
         }
 
         discrete_sample_vars = sorted(
-            _scan_discrete_sample_vars(spec, families, latent)
+            _scan_discrete_sample_vars(spec, families, latent) - fitted_gaps
         )
         discrete_sample_set = set(discrete_sample_vars)
         discrete_count_vars = sorted(
@@ -3332,9 +3335,12 @@ def _compile_scan_panel(
             for v in discrete_sample_vars
             if families.get(v, "gaussian") == "bernoulli"
         )
+        continuous_carries = set(endo_keys if coherent else endo_lag_bases)
+        if generative:
+            continuous_carries |= sparse_states
         stochastic_carry_vars = sorted(
             v
-            for v in (endo_keys if coherent else endo_lag_bases)
+            for v in continuous_carries - fitted_gaps
             if v not in latent
             and families.get(v, "gaussian") in ("gaussian", "studentt")
         )
@@ -3361,12 +3367,14 @@ def _compile_scan_panel(
         observed_carry_vars = sorted(
             lagged_observed_vars
             | unlagged_observed_parent_set
+            | fitted_gaps
             | (set(endo_keys) if gaussian_panel else set())
         )
         carry_mu_vars = sorted(
             set(stochastic_carry_vars)
             | set(discrete_sample_vars)
             | set(unlagged_continuous_parents)
+            | fitted_gaps
             | (set(endo_keys) if gaussian_panel else set())
         )
         carry_mu_vars = [var for var in carry_mu_vars if var not in slots.drop_carry_mu]
@@ -3383,7 +3391,7 @@ def _compile_scan_panel(
         gaps: dict[str, Any] = {}
         gap_indices: dict[str, tuple[np.ndarray, ...]] = {}
         for var in observed_carry_vars:
-            if var in sparse_states:
+            if var in fitted_gaps:
                 observed_panel = np.ma.getdata(sparse_panel_data[var])
             elif var in data_sorted.columns:
                 observed_panel = _reshape_to_panel(data_sorted, var, n_units, n_times)
@@ -3396,7 +3404,7 @@ def _compile_scan_panel(
             observed = pytensor.shared(
                 observed_panel.astype("float64"), name=f"_obs_carry_{var}"
             )
-            if var in sparse_states:
+            if var in fitted_gaps:
                 mask = np.ma.getmaskarray(sparse_panel_data[var])
                 gap_indices[var] = np.nonzero(mask)
                 gaps[var] = _scan_gap_reference(
@@ -3759,6 +3767,14 @@ def _compile_scan_panel(
                         new_endo[var] = mu + sigma_val * latent_innov_t[var]
                     else:
                         new_endo[var] = mu
+                elif var in fitted_gaps:
+                    if family in _SCAN_RATE_FAMILIES:
+                        mu = pt.clip(mu, -_SCAN_MU_CLIP_BOUND, _SCAN_MU_CLIP_BOUND)
+                    mean = _response_structural_mean(mu, family)
+                    carry_mu[var] = mean
+                    new_endo[var] = pt.switch(
+                        use_observed_carry_t, obs_carry_t[var], mean
+                    )
                 elif var in discrete_sample_set:
                     if family == "bernoulli":
                         p = 1.0 / (1.0 + pt.exp(-mu))
@@ -3788,7 +3804,7 @@ def _compile_scan_panel(
                         raise RuntimeError(
                             f"unexpected discrete family {family!r} for {var!r}"
                         )
-                    if (
+                    if not generative and (
                         var in discrete_carry_vars
                         or var in unlagged_observed_parent_set
                     ):
@@ -3809,7 +3825,7 @@ def _compile_scan_panel(
                 elif var in stochastic_carry_vars:
                     carry_mu[var] = mu
                     sampled_state = mu + carry_residual_t[var]
-                    if coherent:
+                    if generative:
                         # The generative graph cannot condition future states on
                         # observations, even when its legacy carry flag is set.
                         new_endo[var] = sampled_state
@@ -3984,15 +4000,24 @@ def _compile_scan_panel(
 
             family = families.get(var, "gaussian")
 
-            if coherent:
-                pm.Deterministic(var, carry_all)
+            if coherent or (
+                generative
+                and sparse_panel_data
+                and (var in stochastic_carry_vars or var in discrete_sample_set)
+            ):
+                states = (
+                    pt.cast(carry_all, "int64")
+                    if var in discrete_sample_set
+                    else carry_all
+                )
+                outcome = pm.Deterministic(var, states)
             elif var in block_outputs:
-                pm.Deterministic(var, block_outputs[var])
+                outcome = pm.Deterministic(var, block_outputs[var])
             else:
                 dist, mean_arg, kwargs = _scan_likelihood(
                     var, family, scan_model, sigma_rvs
                 )
-                if var in sparse_states:
+                if var in fitted_gaps:
                     # The conditional mean may depend on an earlier gap via
                     # the scan. A reference RV supplies the centered gap value
                     # without creating a cycle. Its density cancels here,
@@ -4019,14 +4044,17 @@ def _compile_scan_panel(
                         observed=masked.compressed(),
                     )
                     replicated = pt.set_subtensor(carry_all[~mask], measured)
-                    pm.Deterministic(
+                    outcome = pm.Deterministic(
                         var, pt.switch(use_observed_carry, replicated, carry_all)
                     )
                 else:
                     shape: dict[str, Any] = {"shape": (n_times, n_units)}
-                    if var in sparse_panel_data:
+                    if var in sparse_panel_data and not generative:
                         shape = {"observed": sparse_panel_data[var]}
-                    dist(var, **kwargs, **{mean_arg: mu_all}, **shape)
+                    outcome = dist(var, **kwargs, **{mean_arg: mu_all}, **shape)
+            if generative and var in sparse_panel_data:
+                mask = np.ma.getmaskarray(sparse_panel_data[var])
+                pm.Deterministic(f"{var}_unobserved", outcome[mask])
 
     scan_model._pathmc_panel_scan = PanelScanInfo(
         sort_idx=sort_idx,

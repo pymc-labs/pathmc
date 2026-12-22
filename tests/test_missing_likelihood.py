@@ -446,3 +446,100 @@ def test_predictive_do_resamples_sparse_mediator(panel: bool) -> None:
         np.testing.assert_allclose(
             forecast["Y"], np.broadcast_to(6 * x.T, (1, 3, 4, 2)), atol=0.001
         )
+
+
+@pytest.mark.parametrize("family", ["gaussian", "studentt"])
+def test_sparse_same_time_parent_is_sampled_in_mixed_panel(family: str) -> None:
+    model = pathmc.model(
+        "M ~ 0 + 2*X\nY ~ 0 + 3*M + 0*lag(X)",
+        data=_panel({
+            "X": np.full((1, 4), 10.0),
+            "M": np.array([[20.0, np.nan, 20.0, 20.0]]),
+            "Y": np.array([[60.0, 60.0, np.nan, 60.0]]),
+        }),
+        panel={"unit": "unit", "time": "time"},
+        families={"M": family, "Y": "studentt"},
+    )
+    assert "carry_innovations_M" not in model.pymc_model.named_vars
+
+    prior = model.sample_prior_predictive(draws=40, random_seed=19).prior
+    m_prior = prior["M"].to_numpy()
+    np.testing.assert_allclose(prior["M_unobserved"], m_prior[..., 1, :])
+    np.testing.assert_allclose(prior["Y_unobserved"], prior["Y"].to_numpy()[..., 2, :])
+    np.testing.assert_allclose(prior["mu_Y"], 3.0 * m_prior)
+    assert ((m_prior - 20) / prior["sigma_M"].to_numpy()[..., None, None]).std() > 0.65
+
+    draw_params = {
+        "sigma_M": np.asarray(2.0),
+        "sigma_Y": np.asarray(1e-5),
+        "nu_Y": np.asarray(8.0),
+        "M_unobserved": np.asarray([-300.0]),
+        "Y_unobserved": np.asarray([-100.0]),
+        "M": np.array([[20.0], [-300.0], [20.0], [20.0]]),
+        "Y": np.array([[60.0], [60.0], [-100.0], [60.0]]),
+    }
+    if family == "studentt":
+        draw_params["nu_M"] = np.asarray(8.0)
+    model._idata = xr.DataTree.from_dict({
+        "posterior": xr.Dataset({
+            name: (
+                ("chain", "draw", *(f"{name}_dim_{i}" for i in range(value.ndim))),
+                np.broadcast_to(value, (1, 40, *value.shape)),
+            )
+            for name, value in draw_params.items()
+        })
+    })
+    forecast = model.predict(
+        one_step_ahead=False, extend_inferencedata=False, random_seed=19
+    ).posterior_predictive
+    assert forecast["M"].std() > 1.3
+    np.testing.assert_allclose(forecast["Y"], 3 * forecast["M"], atol=0.001)
+
+    held = model.do(
+        set={"X": 10.0}, kind="predictive", simulate_over="time", random_seed=19
+    ).dataset
+    assert held["M"].std() > 1.3
+    np.testing.assert_allclose(held["Y"], 3 * held["M"], atol=0.001)
+
+    one_step = model.predict(
+        extend_inferencedata=False, random_seed=19
+    ).posterior_predictive
+    np.testing.assert_allclose(one_step["M"].to_numpy()[..., 1, 0], -300.0)
+    np.testing.assert_allclose(one_step["Y"].to_numpy()[..., 1, 0], -900.0, atol=0.001)
+
+
+@pytest.mark.parametrize("family", ["bernoulli", "poisson", "negbinomial"])
+def test_sparse_terminal_prior_reports_discrete_gap_draw(family: str) -> None:
+    model = pathmc.model(
+        "Y ~ 0 + 0*lag(X)",
+        data=_panel({
+            "X": np.ones((1, 4)),
+            "Y": np.array([[0.0, 1.0, np.nan, 0.0]]),
+        }),
+        families={"Y": family},
+        panel={"unit": "unit", "time": "time"},
+    )
+    prior = model.sample_prior_predictive(draws=40, random_seed=42).prior
+    y = prior["Y"].to_numpy()
+    assert np.issubdtype(y.dtype, np.integer)
+    assert y.std() > 0
+    np.testing.assert_array_equal(prior["Y_unobserved"], y[..., 2, :])
+
+
+def test_sparse_bernoulli_prior_reuses_draw_for_child() -> None:
+    model = pathmc.model(
+        "M ~ 0 + 0*lag(X)\nY ~ 0 + 3*M",
+        data=_panel({
+            "X": np.ones((1, 4)),
+            "M": np.array([[0.0, 1.0, np.nan, 0.0]]),
+            "Y": np.zeros((1, 4)),
+        }),
+        families={"M": "bernoulli"},
+        panel={"unit": "unit", "time": "time"},
+    )
+    prior = model.sample_prior_predictive(draws=40, random_seed=42).prior
+    mediator = prior["M"].to_numpy()
+    assert np.issubdtype(mediator.dtype, np.integer)
+    np.testing.assert_array_equal(np.unique(mediator), [0, 1])
+    np.testing.assert_array_equal(prior["M_unobserved"], mediator[..., 2, :])
+    np.testing.assert_array_equal(prior["mu_Y"], 3 * mediator)

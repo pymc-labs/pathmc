@@ -2037,11 +2037,10 @@ def _panel_predictive_sample_kwargs(
     carry_noise: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     """Keep scan outcomes in the output when refreshing their process noise."""
-    free_names = {rv.name for rv in do_model.free_RVs}
-    imputations = {f"{var}_unobserved" for var in sparse_outcomes}
-    sample_vars = sorted(({*carry_noise} | imputations) & free_names)
-    if not sample_vars:
+    if not sparse_outcomes:
         return {}
+    free_names = {rv.name for rv in do_model.free_RVs}
+    sample_vars = sorted({*carry_noise, *sparse_outcomes} & free_names)
     var_names = [
         var
         for var in graph_info.topological_order
@@ -2631,8 +2630,8 @@ def run_do_panel_unified(
                         graph_info,
                         set,
                         released,
-                        scan_info.sparse_outcomes,
-                        scan_info.carry_noise if scan_info.sparse_outcomes else (),
+                        sparse_outcomes=scan_info.sparse_outcomes,
+                        carry_noise=scan_info.carry_noise,
                     ),
                 )
 
