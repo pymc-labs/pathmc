@@ -4,6 +4,10 @@
 
 Remember, when running into bugs or complex issues, it is not impossible we are finding bugs in external packages. In which case, flag potential issues to the user, suggesting the formation of an issue in the relevant upstream repo.
 
+## The pathmc skill
+
+Before writing a model spec, example, user-guide page, or docstring that uses the pathmc API, read [`pathmc/skills/pathmc/SKILL.md`](pathmc/skills/pathmc/SKILL.md). It is the guide users' agents get, and its gotchas apply here too. `skills.sh.json` points the skills CLI (`npx skills add pymc-labs/pathmc`) at `pathmc/skills/`; do not add copies or stubs of the skill under `.agents/skills/`, because the CLI would install those instead.
+
 ## Workflow
 
 1. Add regression tests and maintain fixtures/setup for the agreed behavior. Existing fixtures may be corrected without separate approval when independent evidence shows they no longer construct the intended inputs; preserve assertions and expected results, and have an independent reviewer verify that the correction preserves the behavioral check. Changes to existing expected behavior still require human review. Never weaken assertions, narrow coverage, or skip a failing case to conceal a defect; remove obsolete tests only with evidence that their contract no longer applies.
