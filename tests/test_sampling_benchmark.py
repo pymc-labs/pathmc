@@ -31,6 +31,17 @@ def _benchmark_module():
     return module
 
 
+def test_cli_help_formats_matrix_observation_rate(monkeypatch, capsys):
+    module = _benchmark_module()
+    monkeypatch.setattr(module.sys, "argv", [module.__file__, "--help"])
+
+    with pytest.raises(SystemExit) as exc_info:
+        module.main()
+
+    assert exc_info.value.code == 0
+    assert "20% observed" in " ".join(capsys.readouterr().out.split())
+
+
 def test_comparison_preserves_failures_and_diagnostic_denominator():
     module = _benchmark_module()
 

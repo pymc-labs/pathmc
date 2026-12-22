@@ -424,7 +424,7 @@ def main() -> None:
     parser.add_argument(
         "--matrix",
         action="store_true",
-        help="1/3 x 30 and 1/10 x 300, dense and 20% observed",
+        help="1/3 x 30 and 1/10 x 300, dense and 20%% observed",
     )
     parser.add_argument("--units", type=int, default=1)
     parser.add_argument("--periods", type=int, default=30)
