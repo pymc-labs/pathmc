@@ -414,7 +414,7 @@ def main() -> None:
         "--output",
         type=Path,
         required=True,
-        help="Directory for per-run JSON and summary.json",
+        help="New or empty results directory, or saved results for --summarize-only",
     )
     parser.add_argument(
         "--sampler",
@@ -509,7 +509,21 @@ def main() -> None:
             args.chains,
             args.repetitions,
         ) = 1, 8, 20, 20, 1, 1
-    args.output.mkdir(parents=True, exist_ok=True)
+    output_in_use = (
+        f"Output path {args.output} is in use; use a new output directory "
+        "or pass --summarize-only to rebuild reports from the saved runs."
+    )
+    try:
+        args.output.mkdir(parents=True, exist_ok=True)
+        if any(args.output.iterdir()):
+            parser.error(output_in_use)
+        # Claim the directory before starting workers, even if another invocation
+        # also saw it empty. The normal report writes then replace this summary.
+        with (args.output / "summary.json").open("x") as summary:
+            json.dump(summarize([]), summary, indent=2)
+            summary.write("\n")
+    except FileExistsError:
+        parser.error(output_in_use)
     source_commit = subprocess.check_output(
         ["git", "rev-parse", "HEAD"], text=True
     ).strip()

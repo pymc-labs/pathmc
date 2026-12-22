@@ -20,6 +20,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
 
 
 def _benchmark_module():
@@ -176,6 +177,52 @@ def test_crashed_worker_records_reproduction_command_and_settings(
         report["worker_environment"]["XLA_FLAGS"]
         == "--xla_force_host_platform_device_count=1"
     )
+
+
+def test_reusing_output_with_a_different_sampler_preserves_reports(
+    tmp_path, monkeypatch, capsys
+):
+    module = _benchmark_module()
+    output = tmp_path / "benchmark"
+    args = [
+        module.__file__,
+        "--output",
+        str(output),
+        "--cache",
+        "cold",
+        "--repetitions",
+        "1",
+        "--sampler",
+        "pymc",
+    ]
+    monkeypatch.setattr(module.sys, "argv", args)
+    monkeypatch.setattr(
+        module.subprocess, "check_output", lambda *a, **kw: "test-candidate\n"
+    )
+    worker_calls = []
+
+    def crashed_worker(command, **kwargs):
+        worker_calls.append(command)
+        return SimpleNamespace(returncode=-11)
+
+    monkeypatch.setattr(module.subprocess, "run", crashed_worker)
+    module.main()
+    original = {path.name: path.read_bytes() for path in output.iterdir()}
+    assert set(original) == {
+        "u1-t30-obs0.2-pymc-cold-0.json",
+        "u1-t30-obs0.2-pymc-cold-0.log",
+        "summary.json",
+        "parameter-diagnostics.csv",
+    }
+
+    args[-1] = "numpyro"
+    with pytest.raises(SystemExit) as error:
+        module.main()
+
+    assert error.value.code == 2
+    assert "use a new output directory" in capsys.readouterr().err
+    assert len(worker_calls) == 1
+    assert {path.name: path.read_bytes() for path in output.iterdir()} == original
 
 
 def test_rebuild_preserves_parameter_efficiency_and_raw_reports(tmp_path, monkeypatch):
