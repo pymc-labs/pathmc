@@ -11,443 +11,235 @@
 #   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 #   See the License for the specific language governing permissions and
 #   limitations under the License.
-"""Tests for the first-interaction welcome decision.
-
-These tests do not call GitHub. They pass author history in memory.
-"""
+"""Test the welcome workflow against mocked GitHub responses."""
 
 from __future__ import annotations
 
-import importlib.util
 import json
 import os
+import re
 import shutil
 import subprocess
-import sys
 from pathlib import Path
+from textwrap import dedent
 
 import pytest
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
-SCRIPT_PATH = REPO_ROOT / "scripts" / "welcome_decision.py"
-WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "welcome.yml"
-PR_TEMPLATE = "Thanks for opening your first pull request, @{actor}\n"
-ISSUE_TEMPLATE = "Thanks for opening your first issue, @{actor}\n"
+WORKFLOW = (
+    Path(__file__).resolve().parents[1] / ".github" / "workflows" / "welcome.yml"
+).read_text(encoding="utf-8")
 
 
-def _load_script_module():
-    spec = importlib.util.spec_from_file_location("welcome_decision", SCRIPT_PATH)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = module
-    spec.loader.exec_module(module)
-    return module
+def _block(key: str) -> str:
+    # PyYAML is not a test dependency. Read the step's literal YAML values.
+    match = re.search(
+        rf"^          {key}: \|\n((?: {{12}}[^\n]*\n|\n)+)", WORKFLOW, re.M
+    )
+    assert match is not None, key
+    return dedent(match[1])
+
+
+_RUN = """
+const assert = require('node:assert/strict');
+const {readFileSync} = require('node:fs');
+const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+const {
+  script, event, historyPages = [[]], author = 'ada', actor = author, number = 709,
+  repo = {owner: 'pymc-labs', repo: 'pathmc'}, repeats = 1, expectedBody, apiFailure,
+} = JSON.parse(readFileSync(0, 'utf8'));
+const item = event === 'issues' ? 'issue' : 'pull_request';
+const context = {
+  eventName: event, actor, repo, issue: {number},
+  payload: {[item]: {user: {login: author}}},
+};
+const thread = {...repo, issue_number: number};
+const bot = {login: 'github-actions[bot]'};
+const commentPages = [[
+  {user: bot, body: 'An unrelated policy comment.'},
+  {user: {login: actor}, body: expectedBody},
+]];
+const calls = [], posts = [], errors = [];
+const issues = {
+  listForRepo: Symbol('listForRepo'),
+  listComments: Symbol('listComments'),
+  async createComment(args) {
+    calls.push('post');
+    posts.push(args);
+    commentPages.push([{user: bot, body: '  ' + args.body + '\\n'}]);
+  },
+};
+const github = {
+  rest: {issues},
+  async paginate(method, args) {
+    if (method === issues.listForRepo) {
+      calls.push('history');
+      assert.deepEqual(args, {...repo, creator: author, state: 'all', per_page: 100});
+      if (apiFailure === 'history') throw new Error('History API unavailable');
+      return historyPages?.flat();
+    }
+    calls.push('comments');
+    assert.equal(method, issues.listComments);
+    assert.deepEqual(args, {...thread, per_page: 100});
+    if (apiFailure === 'comments') throw new Error('Comments API unavailable');
+    return commentPages.flat();
+  },
+};
+const run = new AsyncFunction('github', 'context', 'core', script);
+(async () => {
+  for (let index = 0; index < repeats; index++) {
+    try {
+      await run(github, context, {info() {}});
+    } catch (error) {
+      errors.push(error.message);
+    }
+  }
+  console.log(JSON.stringify({calls, posts, errors}));
+})().catch((error) => { console.error(error); process.exitCode = 1; });
+"""
 
 
 @pytest.fixture(scope="module")
-def script_module():
-    return _load_script_module()
-
-
-def _decide(script_module, **overrides: object) -> dict[str, object]:
-    payload: dict[str, object] = {
-        "event": "pull_request_target",
-        "actor": "newcomer",
-        "number": 709,
-        "authored": [{"number": 709, "pull_request": True}],
-        "pr_message": PR_TEMPLATE,
-        "issue_message": ISSUE_TEMPLATE,
-    }
-    payload.update(overrides)
-    return script_module.welcome_decision(
-        event=payload["event"],
-        actor=payload["actor"],
-        number=payload["number"],
-        authored=payload["authored"],
-        pr_message=payload["pr_message"],
-        issue_message=payload["issue_message"],
-    )
-
-
-def test_pr_author_with_earlier_pr_and_no_issue_is_not_welcomed(script_module) -> None:
-    """leninworld had merged PR 554 before opening PR 709, and had no issue."""
-    decision = _decide(
-        script_module,
-        actor="leninworld",
-        number=709,
-        authored=[
-            {"number": 554, "pull_request": True},
-            {"number": 709, "pull_request": True},
-            {"number": 710, "pull_request": True},
-        ],
-    )
-    assert decision["post"] is False
-    assert decision["body"] is None
-    assert decision["kind"] is None
-
-
-def test_first_pr_author_receives_exactly_one_pr_welcome(script_module) -> None:
-    decision = _decide(
-        script_module,
-        actor="newcomer",
-        number=800,
-        authored=[{"number": 800, "pull_request": True}],
-    )
-    assert decision["post"] is True
-    assert decision["kind"] == "pr"
-    assert decision["body"] == "Thanks for opening your first pull request, @newcomer\n"
-    assert "first issue" not in str(decision["body"])
-    unindexed = _decide(script_module, actor="newcomer", number=800, authored=[])
-    assert unindexed["post"] is True
-    assert unindexed["kind"] == "pr"
-    assert unindexed["body"] == decision["body"]
-
-
-def test_earlier_issue_does_not_block_or_replace_a_first_pr_welcome(
-    script_module,
-) -> None:
-    decision = _decide(
-        script_module,
-        actor="newcomer",
-        number=800,
-        authored=[
-            {"number": 12, "pull_request": False},
-            {"number": 800, "pull_request": {"html_url": "https://example.test/800"}},
-        ],
-    )
-    assert decision == {
-        "post": True,
-        "kind": "pr",
-        "body": "Thanks for opening your first pull request, @newcomer\n",
-        "reason": "first pr",
-    }
-
-
-def test_issue_author_with_earlier_issue_and_no_pr_is_not_welcomed(
-    script_module,
-) -> None:
-    decision = _decide(
-        script_module,
-        event="issues",
-        actor="reporter",
-        number=40,
-        authored=[{"number": 3}, {"number": 40}],
-    )
-    assert decision["post"] is False
-    assert decision["body"] is None
-
-
-def test_first_issue_author_receives_exactly_one_issue_welcome(script_module) -> None:
-    decision = _decide(
-        script_module,
-        event="issues",
-        actor="reporter",
-        number=40,
-        authored=[{"number": 40}],
-    )
-    assert decision["post"] is True
-    assert decision["kind"] == "issue"
-    assert decision["body"] == "Thanks for opening your first issue, @reporter\n"
-    assert "pull request" not in str(decision["body"])
-
-
-def test_earlier_pr_does_not_block_or_replace_a_first_issue_welcome(
-    script_module,
-) -> None:
-    decision = _decide(
-        script_module,
-        event="issues",
-        actor="reporter",
-        number=40,
-        authored=[
-            {"number": 554, "pull_request": True},
-            {"number": 40, "pull_request": None},
-        ],
-    )
-    assert decision["kind"] == "issue"
-    assert decision["body"] == "Thanks for opening your first issue, @reporter\n"
-
-
-def test_current_and_later_items_are_not_history(script_module) -> None:
-    decision = _decide(
-        script_module,
-        number=709,
-        authored=[
-            {"number": 709, "pull_request": True},
-            {"number": 710, "pull_request": True},
-        ],
-    )
-    assert decision["post"] is True
-    assert decision["kind"] == "pr"
-
-
-@pytest.mark.parametrize(
-    "actor", ["github-actions[bot]", "dependabot[bot]", "renovate"]
-)
-def test_bot_actors_are_not_welcomed(script_module, actor: str) -> None:
-    decision = _decide(
-        script_module,
-        actor=actor,
-        event="pull_request_target",
-        authored=[],
-    )
-    assert decision["post"] is False
-    issue = _decide(script_module, actor=actor, event="issues", number=1, authored=[])
-    assert issue["post"] is False
-
-
-def test_query_filters_to_this_author_and_all_states(script_module) -> None:
-    args = script_module.query_args(
-        owner="pymc-labs", repo="pathmc", author="leninworld"
-    )
-    assert args == {
-        "owner": "pymc-labs",
-        "repo": "pathmc",
-        "creator": "leninworld",
-        "state": "all",
-        "per_page": 100,
-    }
-    assert "author" not in args
-
-
-def test_query_refuses_empty_author(script_module) -> None:
-    with pytest.raises(ValueError, match="Refusing to list every issue"):
-        script_module.query_args(owner="pymc-labs", repo="pathmc", author="")
-
-
-def test_omitted_history_does_not_welcome_everyone(
-    script_module, tmp_path: Path
-) -> None:
-    payload = tmp_path / "payload.json"
-    payload.write_text(
-        json.dumps({
-            "event": "pull_request_target",
-            "actor": "newcomer",
-            "number": 1,
-            "pr_message": PR_TEMPLATE,
-            "issue_message": ISSUE_TEMPLATE,
-        }),
-        encoding="utf-8",
-    )
-    result = subprocess.run(
-        [sys.executable, str(SCRIPT_PATH), "decide", "--payload-file", str(payload)],
-        check=False,
-        capture_output=True,
-        text=True,
-    )
-    assert result.returncode == 1
-    assert "authored is required" in result.stderr
-
-
-def test_cli_reported_history_posts_nothing(tmp_path: Path) -> None:
-    payload = tmp_path / "payload.json"
-    payload.write_text(
-        json.dumps({
-            "event": "pull_request_target",
-            "actor": "leninworld",
-            "number": 709,
-            "authored": [
-                {"number": 554, "pull_request": True},
-                {"number": 709, "pull_request": True},
-            ],
-            "pr_message": PR_TEMPLATE,
-            "issue_message": ISSUE_TEMPLATE,
-        }),
-        encoding="utf-8",
-    )
-    result = subprocess.run(
-        [sys.executable, str(SCRIPT_PATH), "decide", "--payload-file", str(payload)],
-        check=False,
-        capture_output=True,
-        text=True,
-    )
-    assert result.returncode == 0
-    assert json.loads(result.stdout)["post"] is False
-
-
-def _workflow_text() -> str:
-    return WORKFLOW_PATH.read_text(encoding="utf-8")
-
-
-def _literal_block(workflow: str, key: str) -> str:
-    prefix = f"{key}: |"
-    lines = workflow.splitlines()
-    start = next(i for i, line in enumerate(lines) if line.strip() == prefix)
-    indent = None
-    body: list[str] = []
-    for line in lines[start + 1 :]:
-        if line.strip() == "":
-            body.append("")
-            continue
-        current = len(line) - len(line.lstrip(" "))
-        if indent is None:
-            indent = current
-        if current < indent:
-            break
-        body.append(line[indent:])
-    return "\n".join(body) + "\n"
-
-
-def test_workflow_runs_the_tested_decision_without_first_interaction() -> None:
-    workflow = _workflow_text()
-    assert "actions/first-interaction" not in workflow
-    assert "actions/checkout" not in workflow
-    assert "contents:" not in workflow
-    script = workflow.split("script: |", 1)[1]
-    assert "pulls.list" not in script
-    assert "head.sha" not in workflow
-    assert "github.event.pull_request.head" not in workflow
-    assert "github.paginate(github.rest.issues.listForRepo, query)" in workflow
-    assert workflow.count("createComment") == 1
-    assert "body: decision.body" in workflow
-    assert "event: context.eventName" in workflow
-    embedded = _literal_block(workflow, "WELCOME_DECISION_PY")
-    assert embedded == SCRIPT_PATH.read_text(encoding="utf-8")
-
-
-def test_workflow_keeps_the_pr_welcome_text() -> None:
-    workflow = _workflow_text()
-    pr_message = _literal_block(workflow, "pr_message")
-    issue_message = _literal_block(workflow, "issue_message")
-    assert "LinkedIn" not in pr_message
-    assert "review your changes soon" not in pr_message
-    assert "CONTRIBUTING.md#first-pull-requests" in pr_message
-    assert "assignment" in pr_message
-    assert "spam?" in pr_message
-    assert "{actor}" in pr_message
-    assert "first issue" in issue_message
-    assert "spam?" not in issue_message
-
-
-def test_first_pr_posts_the_workflow_pr_message(script_module) -> None:
-    workflow = _workflow_text()
-    decision = _decide(
-        script_module,
-        actor="ada",
-        pr_message=_literal_block(workflow, "pr_message"),
-        issue_message=_literal_block(workflow, "issue_message"),
-    )
-    assert decision["kind"] == "pr"
-    body = str(decision["body"])
-    assert body.count("Welcome to pathmc") == 1
-    assert "@ada" in body
-    assert "first pull request" in body
-    assert "first issue" not in body
-    assert "spam?" in body
-
-
-def test_bot_markers_match_the_workflow_skip(script_module) -> None:
-    job_if = _workflow_text().split("if: >-", 1)[1].split("permissions:", 1)[0]
-    for marker in script_module.BOT_ACTOR_MARKERS:
-        assert f"contains(github.actor, '{marker}')" in job_if
-
-
-@pytest.mark.parametrize(
-    ("event", "item", "message"),
-    [
-        ("issues", "issue", "issue_message"),
-        ("pull_request_target", "pull_request", "pr_message"),
-    ],
-)
-def test_workflow_posts_only_one_welcome_across_replay(
-    tmp_path: Path, event: str, item: str, message: str
-) -> None:
+def run_welcome():
     node = shutil.which("node")
     if node is None:
         pytest.skip("Node.js is required to execute the workflow script")
 
-    workflow = _workflow_text()
-    env = {
-        **os.environ,
-        "PATH": os.pathsep.join((str(Path(sys.executable).parent), os.environ["PATH"])),
-        "TMPDIR": str(tmp_path),
-        "WELCOME_DECISION_PY": _literal_block(workflow, "WELCOME_DECISION_PY"),
-        "pr_message": _literal_block(workflow, "pr_message"),
-        "issue_message": _literal_block(workflow, "issue_message"),
-    }
-    runner = r"""
-        const assert = require('node:assert/strict');
-        const {readFileSync} = require('node:fs');
-        const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
-        const run = new AsyncFunction(
-          'require', 'github', 'context', 'core', readFileSync(0, 'utf8'),
-        );
-        const [event, item, message] = process.argv.slice(1);
-        const actor = 'ada';
-        const number = 709;
-        const repo = {owner: 'pymc-labs', repo: 'pathmc'};
-        const context = {
-          repo, actor, eventName: event, issue: {number},
-          payload: {[item]: {user: {login: actor}}},
-        };
-        const body = process.env[message].replace('{actor}', actor);
-        const thread = {...repo, issue_number: number};
-        const bot = {login: 'github-actions[bot]'};
-        const comments = [
-          {user: bot, body: 'An unrelated policy comment.'},
-          {user: {login: actor}, body},
-        ];
-        const posts = [];
-        const issues = {
-          listForRepo: Symbol('listForRepo'),
-          listComments: Symbol('listComments'),
-          async createComment(args) {
-            posts.push(args);
-            comments.push({user: bot, body: '  ' + args.body + '\n'});
-          },
-        };
-        const github = {
-          rest: {issues},
-          async paginate(method, args) {
-            if (method === issues.listForRepo) {
-              assert.deepEqual(args, {...repo, creator: actor, state: 'all', per_page: 100});
-              return [{number, ...(item === 'pull_request' ? {pull_request: {}} : {})}];
-            }
-            assert.equal(method, issues.listComments);
-            assert.deepEqual(args, {...thread, per_page: 100});
-            return comments;
-          },
-        };
-        const core = {info() {}, setFailed(message) { assert.fail(message); }};
-        (async () => {
-          await run(require, github, context, core);
-          assert.deepEqual(posts, [{...thread, body}]);
-          await run(require, github, context, core);
-          assert.deepEqual(posts, [{...thread, body}]);
-        })().catch((error) => { console.error(error); process.exitCode = 1; });
-    """
-    result = subprocess.run(
-        [node, "-e", runner, event, item, message],
-        input=_literal_block(workflow, "script"),
-        env=env,
-        check=False,
-        capture_output=True,
-        text=True,
-    )
-    assert result.returncode == 0, result.stderr
+    def run(event: str, **scenario: object) -> dict:
+        result = subprocess.run(
+            [node, "-e", _RUN],
+            input=json.dumps({"script": _block("script"), "event": event, **scenario}),
+            env={
+                **os.environ,
+                "pr_message": _block("pr_message"),
+                "issue_message": _block("issue_message"),
+            },
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        return json.loads(result.stdout)
+
+    return run
 
 
-def test_embedded_copy_rejects_the_reported_history(tmp_path: Path) -> None:
-    embedded = _literal_block(_workflow_text(), "WELCOME_DECISION_PY")
-    helper = tmp_path / "welcome_decision.py"
-    helper.write_text(embedded, encoding="utf-8")
-    payload = tmp_path / "payload.json"
-    payload.write_text(
-        json.dumps({
-            "event": "pull_request_target",
-            "actor": "leninworld",
-            "number": 709,
-            "authored": [{"number": 554, "pull_request": True}],
-            "pr_message": PR_TEMPLATE,
-            "issue_message": ISSUE_TEMPLATE,
-        }),
-        encoding="utf-8",
+@pytest.mark.parametrize("event", ["pull_request_target", "issues"])
+@pytest.mark.parametrize("history", ["unindexed", "first", "returning"])
+def test_welcome_counts_only_earlier_items_of_the_same_type(
+    run_welcome, event: str, history: str
+) -> None:
+    pr = event == "pull_request_target"
+    author = "leninworld" if pr and history == "returning" else "newcomer"
+    actor = "ada"
+    message = "pr_message" if pr else "issue_message"
+    body = _block(message).replace("{actor}", actor)
+    same_kind = {"pull_request": {}} if pr else {}
+    other_kind = {} if pr else {"pull_request": {}}
+    history_pages = []
+    if history != "unindexed":
+        history_pages = [[{"number": 709, **same_kind}, {"number": 710, **same_kind}]]
+        earlier = same_kind if history == "returning" else other_kind
+        history_pages.append([{"number": 554, **earlier}])
+    result = run_welcome(
+        event,
+        historyPages=history_pages,
+        author=author,
+        actor=actor,
+        expectedBody=body,
+        repeats=1 if history == "returning" else 2,
     )
-    result = subprocess.run(
-        [sys.executable, str(helper), "decide", "--payload-file", str(payload)],
-        check=False,
-        capture_output=True,
-        text=True,
+    if history == "returning":
+        assert result == {"posts": [], "calls": ["history"], "errors": []}
+    else:
+        assert result == {
+            "posts": [
+                {
+                    "owner": "pymc-labs",
+                    "repo": "pathmc",
+                    "issue_number": 709,
+                    "body": body,
+                }
+            ],
+            "calls": ["history", "comments", "post", "history", "comments"],
+            "errors": [],
+        }
+
+
+@pytest.mark.parametrize(
+    ("event", "scenario", "calls", "message"),
+    [
+        ("pull_request", {}, [], "Unsupported welcome event"),
+        ("pull_request_target", {"author": ""}, [], "Incomplete welcome event"),
+        ("issues", {"actor": ""}, [], "Incomplete welcome event"),
+        ("issues", {"number": None}, [], "Incomplete welcome event"),
+        ("issues", {"repo": {}}, [], "Incomplete welcome event"),
+        ("issues", {"historyPages": None}, ["history"], None),
+        ("issues", {"historyPages": [[{}]]}, ["history"], "no valid number"),
+        ("issues", {"apiFailure": "history"}, ["history"], "History API unavailable"),
+        (
+            "issues",
+            {"apiFailure": "comments"},
+            ["history", "comments"],
+            "Comments API unavailable",
+        ),
+    ],
+)
+def test_malformed_events_and_api_failures_do_not_post(
+    run_welcome, event: str, scenario: dict, calls: list[str], message: str | None
+) -> None:
+    result = run_welcome(event, **scenario)
+    assert result["posts"] == []
+    assert result["calls"] == calls
+    (error,) = result["errors"]
+    if message is not None:
+        assert message in error
+
+
+def test_workflow_uses_only_a_pinned_script_with_comment_permissions() -> None:
+    (action,) = re.findall(r"^ +(?:- )?uses: (\S+)", WORKFLOW, re.M)
+    assert re.fullmatch(r"actions/github-script@[0-9a-f]{40}", action)
+    assert not re.search(r"^ +(?:- )?run:", WORKFLOW, re.M)
+    assert "\npermissions: {}\n" in WORKFLOW
+    assert (
+        "\n    permissions:\n      issues: write\n      pull-requests: write\n    steps:"
+        in WORKFLOW
     )
-    assert result.returncode == 0
-    assert json.loads(result.stdout)["post"] is False
+    assert "head.sha" not in WORKFLOW
+    assert "github.event.pull_request.head" not in WORKFLOW
+    assert re.findall(
+        r"^  (pull_request_target|issues):\n    types: \[opened\]$", WORKFLOW, re.M
+    ) == [
+        "pull_request_target",
+        "issues",
+    ]
+    assert (
+        "welcome-${{ github.event.issue.number || github.event.pull_request.number }}"
+        in WORKFLOW
+    )
+    assert "cancel-in-progress: false" in WORKFLOW
+
+
+def test_job_excludes_bot_actors() -> None:
+    job_if = WORKFLOW.split("if: >-\n", 1)[1].split("    permissions:", 1)[0]
+    assert dedent(job_if) == (
+        "!contains(github.actor, '[bot]') &&\n"
+        "!contains(github.actor, 'dependabot') &&\n"
+        "!contains(github.actor, 'renovate')\n"
+    )
+
+
+def test_workflow_keeps_the_welcome_text() -> None:
+    pr_message = _block("pr_message")
+    issue_message = _block("issue_message")
+    for message in (pr_message, issue_message):
+        assert message.count("Welcome to pathmc") == 1
+        assert "@{actor}" in message
+        assert "LinkedIn" not in message
+        assert "review your changes soon" not in message
+    assert "CONTRIBUTING.md#first-pull-requests" in pr_message
+    assert "assignment" in pr_message
+    assert "spam?" in pr_message
+    assert "first pull request" in pr_message
+    assert "first issue" not in pr_message
+    assert "first issue" in issue_message
+    assert "pull request" not in issue_message
+    assert "spam?" not in issue_message
