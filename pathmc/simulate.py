@@ -2654,6 +2654,7 @@ def run_do_panel_unified(
     time_idx = (
         np.array(scan_info.time_values) if scan_info.time_values else np.arange(n_times)
     )
+    sampled = ppc.children.get("posterior_predictive")
     predictive_vars: dict[str, xr.DataArray] = {}
 
     for var in graph_info.topological_order:
@@ -2664,8 +2665,8 @@ def run_do_panel_unified(
             filled = _panel_unspecified_exog(var, ones, data, scaling_factors)
             if filled is not None:
                 predictive_vars[var] = filled
-        elif var in ppc.posterior_predictive:
-            recovered = ppc.posterior_predictive[var]
+        elif sampled is not None and var in sampled:
+            recovered = sampled[var]
         elif latent_det is not None and (
             (var if var in stochastic_latent else f"mu_{var}") in latent_det
         ):

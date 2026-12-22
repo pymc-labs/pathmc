@@ -3059,6 +3059,7 @@ def _compile_scan_panel(
     }
     sparse_states = set(sparse_panel_data) & predictor_names
     fitted_gaps = set() if generative else sparse_states
+    generate_sparse_trajectories = generative and bool(sparse_panel_data)
 
     # --- coords ---
     coords: dict[str, Any] = {}
@@ -3422,7 +3423,9 @@ def _compile_scan_panel(
         carry_white_nodes: dict[str, Any] = {}
         for var in stochastic_carry_vars:
             name = f"carry_innovations_{var}"
-            if families.get(var) == "studentt":
+            # The sparse generative graph reports these carries as outcomes.
+            # Complete-data lag carries use unit Normal innovations.
+            if generate_sparse_trajectories and families.get(var) == "studentt":
                 carry_white_nodes[var] = pm.StudentT(
                     name, nu=scan_model[f"nu_{var}"], shape=(n_times, n_units)
                 )
@@ -4001,8 +4004,7 @@ def _compile_scan_panel(
             family = families.get(var, "gaussian")
 
             if coherent or (
-                generative
-                and sparse_panel_data
+                generate_sparse_trajectories
                 and (var in stochastic_carry_vars or var in discrete_sample_set)
             ):
                 states = (

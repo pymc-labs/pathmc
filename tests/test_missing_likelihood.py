@@ -543,3 +543,25 @@ def test_sparse_bernoulli_prior_reuses_draw_for_child() -> None:
     np.testing.assert_array_equal(np.unique(mediator), [0, 1])
     np.testing.assert_array_equal(prior["M_unobserved"], mediator[..., 2, :])
     np.testing.assert_array_equal(prior["mu_Y"], 3 * mediator)
+
+
+def test_sparse_panel_reports_measured_studentt_parent_with_its_family() -> None:
+    model = pathmc.model(
+        "M ~ 0 + 2*X\nY ~ 0 + 3*lag(M)",
+        data=_panel({
+            "X": np.full((1, 4), 10.0),
+            "M": np.full((1, 4), 20.0),
+            "Y": np.array([[60.0, 60.0, np.nan, 60.0]]),
+        }),
+        panel={"unit": "unit", "time": "time"},
+        families={"M": "studentt"},
+    )
+    generative = model._predictive_gen_model()
+    innovations = generative["carry_innovations_M"]
+    assert type(innovations.owner.op).__name__ == _FAMILY_OP["studentt"]
+
+    prior = model.sample_prior_predictive(draws=6, random_seed=19).prior
+    np.testing.assert_allclose(
+        prior["mu_Y"].to_numpy()[..., 1:, :],
+        3 * prior["M"].to_numpy()[..., :-1, :],
+    )
