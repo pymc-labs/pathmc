@@ -57,7 +57,7 @@ import pymc as pm
 
 from pathmc._warnings import _user_stacklevel
 from pathmc.graph import GraphInfo, has_time_carrying_transform
-from pathmc.panel import PanelInfo
+from pathmc.panel import PanelInfo, panel_row_order
 from pathmc.parse import CategoricalCall, Regression, Spec, Term, TransformCall
 from pathmc.policy import _POLICY_REQUIRES_SCAN, policy_scan_slots
 from pathmc.transforms import get_transform
@@ -3019,11 +3019,9 @@ def _compile_scan_panel(
     _warn_high_rate_clip_risk(data, families, endogenous_order)
 
     # --- sort data ---
-    unit_col = panel_info.unit
     time_col = panel_info.time
-    sorted_with_pos = data.with_row_index("__nw_row_pos__").sort([unit_col, time_col])
-    sort_idx = sorted_with_pos["__nw_row_pos__"].to_numpy()
-    data_sorted = sorted_with_pos.drop("__nw_row_pos__")
+    sort_idx = panel_row_order(data, panel_info)
+    data_sorted = data[sort_idx]
     reverse_idx = np.argsort(sort_idx)
     units = panel_info.unit_labels
     n_units = len(units)
