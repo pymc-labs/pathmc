@@ -182,12 +182,18 @@ include_in_header:
           if (!vb || !vb.width || !vb.height) return;
           svg.removeAttribute("height");
           svg.style.height = "auto";
+          svg.style.maxWidth = "100%";
           svg.style.maxHeight = "none";
           svg.style.aspectRatio = `${vb.width} / ${vb.height}`;
         });
       });
       </script>
       <style>
+      /* Quarto's retina PNGs carry fixed dimensions even in narrow columns. */
+      .cell-output-display img.figure-img {
+        max-width: 100%;
+        height: auto;
+      }
       /* great-docs sets figure.figure:has(.mermaid) { display: flex }, which
          lays the caption out beside the SVG and leaves the diagram at its
          intrinsic width. Stack the caption underneath a full-width diagram.

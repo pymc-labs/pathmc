@@ -2670,11 +2670,11 @@ class PathModel:
     ) -> DoResult:
         """Compute unit-level counterfactual outcomes.
 
-        Implements Pearl's three-step procedure (abduction → action →
-        prediction) using posterior draws. Unlike :meth:`do`, which answers
-        population-level questions with exogenous terms at their means,
-        counterfactuals infer individual-specific exogenous values from
-        *evidence* before simulating the intervention in *do*.
+        For each fitted parameter draw, infer the case's disturbances from
+        the factual evidence, replace the intervened equations, and propagate
+        the remaining equations with the same disturbances. This additional
+        conditioning distinguishes the calculation from :meth:`do`. Supplying
+        evidence does not refit the model or reweight parameter draws.
 
         Parameters
         ----------
@@ -2685,13 +2685,13 @@ class PathModel:
             labels and must always be supplied, since a label has no
             population mean to fall back on.
         do : dict[str, Any]
-            Intervention values (same format as ``do(set=...)``); a
-            categorical predictor takes a level label.
+            One scalar intervention value per target. A categorical
+            predictor takes a fitted level label.
         allow_partial_evidence : bool
-            If ``True``, missing numeric evidence is assigned its population
-            mean (U = 0) with a warning. By default, all model variables
-            must be supplied so a counterfactual cannot silently mix
-            individual and population information.
+            By default, supply every variable. With ``True``, pathmc warns
+            and uses zero for omitted numeric inputs during abduction and
+            zero disturbance for omitted outcomes. This shortcut does not
+            integrate over the missing evidence.
 
         Returns
         -------
@@ -2708,7 +2708,8 @@ class PathModel:
             ``hsgp()`` input falls outside the basis boundary frozen from
             the fitted data, or the model uses non-Gaussian families.
         NotImplementedError
-            If the model is a panel model.
+            If the model includes a panel, latent variables, transforms,
+            lags, or basis terms.
         """
         idata = self._require_fitted("counterfactual")
         if self._panel_info is not None:
