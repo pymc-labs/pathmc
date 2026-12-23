@@ -913,11 +913,25 @@ def _reject_top_level_minus(raw: str) -> None:
             )
 
 
+def _numeric_coefficient(token: str) -> float | None:
+    """Value of a numeric coefficient token, or ``None`` if it is a label.
+
+    One pair of grouping parentheses is allowed, so ``(-0.2)`` is the same
+    number as ``-0.2``. Nothing is evaluated: ``(1+2)`` is not a number.
+    """
+    if token.startswith("(") and token.endswith(")"):
+        token = token[1:-1]
+    try:
+        return float(token)
+    except ValueError:
+        return None
+
+
 def _parse_term(raw: str) -> Term:
     """Parse a single term, optionally with a coefficient label and/or transform.
 
-    Numeric labels (e.g. ``1*X``, ``0.5*X``) are treated as fixed
-    coefficient values rather than free parameter names.
+    Numeric labels (e.g. ``1*X``, ``0.5*X``, ``(-0.5)*X``) are treated as
+    fixed coefficient values rather than free parameter names.
     """
     raw = raw.strip()
 
@@ -934,10 +948,8 @@ def _parse_term(raw: str) -> Term:
             if not label_str:
                 raise ParseError(f"Malformed labeled term: '{raw}'.")
             coefficient_token = label_str
-            try:
-                fixed_value = float(label_str)
-                label = None
-            except ValueError:
+            fixed_value = _numeric_coefficient(label_str)
+            if fixed_value is None:
                 label = label_str
 
     if label is not None and _has_pipe(label):
