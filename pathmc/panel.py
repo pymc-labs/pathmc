@@ -322,6 +322,23 @@ def build_panel_info(
     )
 
 
+def panel_row_order(data: nw.DataFrame, panel_info: PanelInfo) -> np.ndarray:
+    """Row positions of *data* sorted by unit, then by time.
+
+    Sorts by label value, the order of ``PanelInfo.unit_labels`` and of the
+    scan's time values. A dataframe sort is not equivalent: it puts a
+    categorical column in category order, which can be any order.
+    """
+
+    def ranks(col: str) -> np.ndarray:
+        values = data[col].to_list()
+        rank = {label: i for i, label in enumerate(sorted(set(values)))}
+        return np.array([rank[value] for value in values], dtype=np.int64)
+
+    # lexsort takes the primary key last.
+    return np.lexsort((ranks(panel_info.time), ranks(panel_info.unit)))
+
+
 def attach_composite_unit(df: nw.DataFrame, panel_info: PanelInfo) -> nw.DataFrame:
     """Add the derived composite unit key column to *df* when needed.
 
