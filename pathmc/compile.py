@@ -2380,23 +2380,6 @@ def _validate_latent_families(families: dict[str, str], latent: set[str]) -> Non
             )
 
 
-def _render_term_for_formula(term: Term) -> str:
-    """Reconstruct the original term string from a parsed Term.
-
-    Handles transforms, interactions, lags, and labeled coefficients.
-    """
-    prefix = ""
-    if term.label is not None:
-        prefix = f"{term.label}*"
-    elif term.fixed_value is not None:
-        prefix = f"{term.fixed_value}*"
-
-    if term.transform is not None:
-        return prefix + _render_transform_call(term.transform)
-    # Interactions and lags already have the full string in .variable
-    return prefix + term.variable
-
-
 def _render_transform_call(tc: TransformCall) -> str:
     """Recursively render a TransformCall back to its original syntax."""
     if isinstance(tc.input_expr, TransformCall):

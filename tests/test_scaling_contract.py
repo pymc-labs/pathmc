@@ -197,6 +197,17 @@ def test_converted_scalar_arithmetic_matches_python_numbers(
         )
 
 
+@pytest.mark.parametrize("modulus", [5, 0])
+def test_converted_scalar_rejects_modular_power_like_float(modulus):
+    factors = ScalingFactors(factors={"X": ((), {(): 10.0})})
+    converted = factors.to_internal(20.0, kind="regressor", dims={"term": "X"})
+
+    with pytest.raises(TypeError):
+        pow(converted, 3, modulus)
+    with pytest.raises(TypeError):
+        pow(3, converted, modulus)
+
+
 def test_converted_scalar_sum_and_python_float_arithmetic_keep_provenance():
     factors = ScalingFactors(factors={"X": ((), {(): 10.0})})
     converted = factors.to_internal(20.0, kind="regressor", dims={"term": "X"})

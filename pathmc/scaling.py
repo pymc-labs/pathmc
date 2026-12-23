@@ -162,10 +162,14 @@ class _ConvertedFloat(float):
     def __rmod__(self, other: Any) -> Any:
         return self._reverse_binary(other, operator.mod)
 
-    def __pow__(self, other: float, modulo: None = None) -> Any:
+    def __pow__(self, other: float, modulo: object = None) -> Any:
+        if modulo is not None:
+            return NotImplemented
         return self._binary(other, operator.pow)
 
-    def __rpow__(self, other: float, modulo: None = None) -> Any:
+    def __rpow__(self, other: float, modulo: object = None) -> Any:
+        if modulo is not None:
+            return NotImplemented
         return self._reverse_binary(other, operator.pow)
 
     def __neg__(self) -> _ConvertedFloat:
