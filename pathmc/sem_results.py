@@ -31,6 +31,7 @@ comparable with the sample moments as lavaan compares them.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 
 import arviz as az
@@ -372,35 +373,77 @@ def sem_matrices(
     )
 
 
-def free_parameter_count(spec: Spec, graph_info: GraphInfo) -> int:
-    """Number of free parameters, counted as lavaan counts them with means.
+def free_parameters(
+    spec: Spec,
+    graph_info: GraphInfo,
+    families: Mapping[str, str] | None = None,
+) -> list[tuple[str, str, str]]:
+    """Every free reported parameter, as lavaan's ``(lhs, op, rhs)``.
 
+    This is the one description of the model's free parameters: the fit
+    measures, the report header and the t-rule all count it, and its
+    entries are the non-fixed rows of :meth:`PathModel.parameter_table`.
     The shared-cause parameterisation spends two loadings on each ``~~``
     pair but identifies one covariance, and the raw anchors and LKJ scales
-    are reparameterisations, so the count is of the reported parameters:
-    intercepts, free loadings and paths, (residual and disturbance)
-    variances, factor correlations, residual covariances.
+    are reparameterisations, so it lists the reported parameters:
+
+    - ``"~1"``: free intercepts;
+    - ``"=~"`` and ``"~"``: free loadings and paths (a unit-variance
+      factor's sign-anchor loading included);
+    - ``"~~"`` on one variable: residual and disturbance variances, a
+      ``latent_normal`` mediator's included, unit-variance factors' not;
+    - ``"~~"`` on two: factor and residual covariances.
     """
-    from pathmc.compile import get_free_predictor_columns
+    from pathmc.compile import get_free_predictor_columns, predictor_coordinate
 
     anchors = sign_anchors(spec)
     unit = {f for f, a in factor_anchors(spec).items() if a.fixed is None}
+    indicators = {
+        m.factor: {t.variable for t in m.indicators} for m in spec.measurements
+    }
+    families = families or {}
     layout = ram_layout(graph_info)
-    count = 0
+    params: list[tuple[str, str, str]] = []
     for reg in spec.regressions:
-        free = get_free_predictor_columns(
-            reg, exclude_variables=anchors.get(reg.lhs, set())
-        )
-        count += len(free) + len(anchors.get(reg.lhs, set()))
+        anchored = anchors.get(reg.lhs, set())
+        columns = list(get_free_predictor_columns(reg, exclude_variables=anchored))
+        by_column = {predictor_coordinate(reg, t): t.variable for t in reg.terms}
+        for column in [*columns, *sorted(anchored)]:
+            if column == "Intercept":
+                params.append((reg.lhs, "~1", ""))
+                continue
+            variable = by_column.get(column, column)
+            if reg.lhs in indicators.get(variable, ()):
+                params.append((variable, "=~", reg.lhs))
+            else:
+                params.append((reg.lhs, "~", variable))
     for var in layout.variables:
         if var in unit:
             continue
+        stochastic = families.get(var, "gaussian") == "latent_normal"
         if var in graph_info.latent and var not in graph_info.latent_factors:
-            continue
-        count += 1
+            if not stochastic:
+                continue
+        params.append((var, "~~", var))
     for block in [*graph_info.factor_cov_blocks, *graph_info.residual_blocks]:
-        count += len(block) * (len(block) - 1) // 2
-    return count + len(graph_info.residual_pairs)
+        members = sorted(block)
+        params.extend(
+            (a, "~~", b) for i, a in enumerate(members) for b in members[i + 1 :]
+        )
+    params.extend((a, "~~", b) for a, b in graph_info.residual_pairs)
+    return params
+
+
+def free_parameter_count(
+    spec: Spec,
+    graph_info: GraphInfo,
+    families: Mapping[str, str] | None = None,
+) -> int:
+    """Number of free parameters, as lavaan counts them with means.
+
+    The length of :func:`free_parameters`.
+    """
+    return len(free_parameters(spec, graph_info, families))
 
 
 def moment_count(graph_info: GraphInfo) -> int:
@@ -775,6 +818,7 @@ def fit_measures(
     matrices: SEMMatrices,
     data: nw.DataFrame,
     *,
+    families: Mapping[str, str] | None = None,
     p_d: float | None = None,
     random_seed: int | np.random.Generator | None = None,
     chunk: int = 256,
@@ -791,6 +835,9 @@ def fit_measures(
         Reported-scale matrices of each draw.
     data : nw.DataFrame
         The fitted data.
+    families : Mapping[str, str], optional
+        Merged families of the model; a ``latent_normal`` latent adds its
+        disturbance variance to the free-parameter count.
     p_d : float, optional
         Effective number of parameters for the BRMSEA. Defaults to the
         free-parameter count.
@@ -847,7 +894,7 @@ def fit_measures(
             rep_mean, rep_cov, flat_mean[start:stop], flat_cov[start:stop], n_obs
         )
 
-    n_free = free_parameter_count(spec, graph_info)
+    n_free = free_parameter_count(spec, graph_info, families)
     n_moments = moment_count(graph_info)
     effective = float(n_free if p_d is None else p_d)
     spare = n_moments - effective

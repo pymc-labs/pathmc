@@ -1392,6 +1392,7 @@ class PathModel:
             self._graph_info,
             self._sem_matrices(idata),
             self._data,
+            families=self._families,
             p_d=p_d,
             random_seed=random_seed,
         )
@@ -1648,7 +1649,7 @@ class PathModel:
         post = idata["posterior"]
         header = {
             "Observations": f"{len(self._data)}",
-            "Free parameters": f"{free_parameter_count(self._spec, self._graph_info)}",
+            "Free parameters": f"{free_parameter_count(self._spec, self._graph_info, self._families)}",
             "Formulation": f"{self._formulation}",
             "Identification": identification,
             "Draws": f"{post.sizes['chain']} chains x {post.sizes['draw']}",

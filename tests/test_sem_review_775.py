@@ -207,7 +207,6 @@ out ~ M
 """
 
 
-@pytest.mark.xfail(strict=True, reason="#775 P2-4: latent_normal sigma not counted")
 def test_free_count_includes_a_stochastic_latent_disturbance():
     # Hand count: loadings y2, y3 (2); intercepts y1-y3 (3); residual SDs
     # y1-y3 (3); var(F) (1); M ~ x (1); sigma_M (1); out ~ M, its intercept
@@ -218,7 +217,56 @@ def test_free_count_includes_a_stochastic_latent_disturbance():
         latent=["M"],
         families={"M": "latent_normal"},
     )
-    assert sr.free_parameter_count(m._spec, m._graph_info) == 14
+    assert sr.free_parameter_count(m._spec, m._graph_info, m._families) == 14
+
+
+FREE_PARAMETER_CASES = {
+    "pairs": (
+        "ind60 =~ x1 + x2 + x3\ndem60 =~ y1 + y2 + y3 + y4\n"
+        "dem60 ~ ind60\ny1 ~~ y3\ny2 ~~ y4",
+        {},
+    ),
+    "std_lv": ("F1 =~ y1 + y2 + y3\nF2 =~ y4 + y5 + y6", {"identification": "std_lv"}),
+    "second_order": (
+        "F1 =~ y1 + y2 + y3\nF2 =~ y4 + y5 + y6\nG =~ F1 + F2",
+        {},
+    ),
+    "stochastic_mediator": (
+        STOCHASTIC_MEDIATOR,
+        {"latent": ["M"], "families": {"M": "latent_normal"}},
+    ),
+}
+
+
+def _covariance_key(lhs: str, op: str, rhs: str) -> tuple[str, str, str]:
+    if op == "~~" and rhs and lhs != rhs:
+        lhs, rhs = sorted((lhs, rhs))
+    return lhs, op, rhs
+
+
+@pytest.mark.parametrize("case", sorted(FREE_PARAMETER_CASES))
+@pytest.mark.parametrize("formulation", ["marginal", "conditional"])
+def test_free_parameters_are_the_free_table_rows(case, formulation):
+    spec, kwargs = FREE_PARAMETER_CASES[case]
+    if formulation == "marginal" and "families" in kwargs:
+        pytest.skip("a latent_normal latent needs the conditional formulation")
+    measurements = parse_spec(spec).measurements
+    factors = {m.factor for m in measurements}
+    indicators = {t.variable for m in measurements for t in m.indicators}
+    extra = ["x", "out"] if "families" in kwargs else []
+    columns = sorted(indicators - factors) + extra
+    m = _with_posterior(
+        _quiet_model(spec, _frame(columns), formulation=formulation, **kwargs)
+    )
+    table = m.parameter_table()
+    free_rows = table.loc[~table["fixed"].astype(bool)]
+    expected = sorted(
+        _covariance_key(*row)
+        for row in free_rows[["lhs", "op", "rhs"]].itertuples(index=False)
+    )
+    listed = sr.free_parameters(m._spec, m._graph_info, m._families)
+    assert sorted(_covariance_key(*p) for p in listed) == expected
+    assert sr.free_parameter_count(m._spec, m._graph_info, m._families) == len(expected)
 
 
 def test_t_rule_counts_an_na_factor_as_unit_variance():
