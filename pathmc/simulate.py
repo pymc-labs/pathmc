@@ -434,9 +434,11 @@ def _predictive_source(
     ppc: Any,
     extra_det: xr.Dataset | None,
     var: str,
+    *,
+    deterministic_latent: bool = False,
 ) -> xr.DataArray | None:
     """Return labelled predictive draws for *var*, if present."""
-    if var in ppc.posterior_predictive:
+    if not deterministic_latent and var in ppc.posterior_predictive:
         return ppc.posterior_predictive[var]
     if f"mu_{var}" in ppc.posterior_predictive:
         return ppc.posterior_predictive[f"mu_{var}"]
@@ -1596,42 +1598,32 @@ def _residual_predictive_sample_kwargs(
     do_model: pm.Model,
     graph_info: GraphInfo,
     intervened: dict[str, float | np.ndarray],
+    deterministic_latents: set[str],
 ) -> dict[str, Any]:
-    """Resample endogenous trace RVs so predictive draws follow ``do()``.
-
-    The estimation model observes block members, so predictive ``do()``
-    samples a generative sibling. Those joints, any non-intervened
-    endogenous free RVs (stochastic latents) and the imputed rows of
-    partially observed outcomes must be listed in ``sample_vars``: a
-    posterior that already contains them would otherwise freeze the
-    estimation draws. ``var_names`` keeps every endogenous variable in the
-    posterior predictive. Returns no kwargs when nothing needs resampling.
-    """
+    """Request fresh endogenous draws from a row-wise generative sibling."""
     joint_names = set(getattr(gen_model, "_pathmc_block_joint_rvs", ()))
+    if not getattr(gen_model, "_pathmc_unconditioned_outcomes", False):
+        return {}
     free_names = {rv.name for rv in do_model.free_RVs}
-    # Imputed rows of a partially observed endogenous variable are trace RVs
-    # too; leaving them out freezes the missing rows at their fitted values.
-    imputed = {
-        f"{var}_unobserved"
-        for var in graph_info.endogenous
-        if f"{var}_unobserved" in free_names
-    }
+    endogenous_rvs = graph_info.endogenous - deterministic_latents
     resample = [
         name
         for name in sorted(free_names)
-        if name in joint_names or name in graph_info.endogenous or name in imputed
+        if name in joint_names or name in endogenous_rvs
     ]
-    if not resample:
-        return {}
     # The sibling owns its own data nodes, so PyMC treats posterior
     # coefficients as stale unless they are explicitly frozen.
-    freeze = [name for name in sorted(free_names) if name not in resample]
+    freeze = [
+        name
+        for name in sorted(free_names)
+        if name not in joint_names and name not in endogenous_rvs
+    ]
     var_names = []
     for var in graph_info.topological_order:
         reported = var in graph_info.endogenous or var in graph_info.latent_factors
         if not reported or var in intervened:
             continue
-        if var in do_model.named_vars:
+        if var not in deterministic_latents and var in do_model.named_vars:
             var_names.append(var)
             continue
         # A deterministic latent is only ``mu_{var}``. Computing it later
@@ -1738,6 +1730,35 @@ def _require_do_kind(kind: str) -> None:
         raise ValueError(f"kind must be 'mean' or 'predictive', got {kind!r}.")
 
 
+def _replace_observed_latent_predictors(
+    model: pm.Model, interventions: Mapping[str, np.ndarray]
+) -> pm.Model:
+    """Sever compiler-tracked latent expressions that use measured block values."""
+    predictors = getattr(model, "_pathmc_observed_latent_predictors", {})
+    held = {
+        predictors[var]: arr for var, arr in interventions.items() if var in predictors
+    }
+    if not held:
+        return model
+
+    from pymc.model.fgraph import (
+        fgraph_from_model,
+        model_from_fgraph,
+        toposort_replace,
+    )
+
+    fgraph, memo = fgraph_from_model(model, inlined_views=True)
+    # A terminal latent can have an estimation predictor that no equation uses.
+    replacements = []
+    for predictor, arr in held.items():
+        if predictor in memo:
+            node = memo[predictor]
+            value = node.type.filter_variable(arr.astype(node.dtype))
+            replacements.append((node, value))
+    toposort_replace(fgraph, tuple(replacements))
+    return model_from_fgraph(fgraph, mutate_fgraph=True)
+
+
 def run_do_pymc(
     gen_model: pm.Model,
     graph_info: GraphInfo,
@@ -1827,6 +1848,14 @@ def run_do_pymc(
 
     N = len(data)
     latent = graph_info.latent
+    # Factors are named RVs (or joint slices) whatever their family, so an
+    # exogenous factor, which has no family entry, is not a deterministic
+    # latent.
+    deterministic_latents = {
+        var
+        for var in latent - graph_info.latent_factors
+        if families.get(var) != "latent_normal"
+    }
 
     block_vars = {v for block in graph_info.residual_blocks for v in block}
 
@@ -1834,32 +1863,18 @@ def run_do_pymc(
     scaled_interventions: dict[str, np.ndarray] = {}
     data_basis_bindings = getattr(gen_model, "_pathmc_data_bases", {})
     for var, val in set.items():
-        # Generative siblings name the block member itself. Descendants
-        # read that realized value, so replacing it drops the intervened
-        # parent's residual and leaves the descendant's own joint slice.
-        # Block members read the structural mean, so the mean walk below
-        # also substitutes ``mu_{var}`` or ``pathmc_resp_{var}``.
+        # Replace the predictor descendants read and, when separate, the
+        # structural mean used by residual-block equations.
         keys: list[str] = []
-        if var in block_vars and var in gen_model.named_vars:
+        if var in deterministic_latents:
+            keys.append(f"mu_{var}")
+        elif (var in block_vars or var in latent) and var in gen_model.named_vars:
             keys.append(var)
             mu_name = f"mu_{var}"
             if mu_name in gen_model.named_vars:
                 keys.append(mu_name)
-        elif var in graph_info.latent_factors and var in gen_model.named_vars:
-            # Factors are named RVs (or joint slices) that indicators read;
-            # an exogenous factor has no structural mean to replace.
-            keys.append(var)
-            mu_name = f"mu_{var}"
-            if mu_name in gen_model.named_vars:
-                keys.append(mu_name)
-        elif var in latent and families.get(var, "gaussian") == "latent_normal":
-            # Descendants read the stochastic latent's own RV, not mu_{var}.
-            keys.append(var)
         elif var in latent or var in block_vars:
             keys.append(f"mu_{var}")
-            latent_node = f"pathmc_latent_{var}"
-            if var in latent and latent_node in gen_model.named_vars:
-                keys.append(latent_node)
         else:
             keys.append(var)
         arr = _scale_cross_section_intervention(
@@ -1876,16 +1891,20 @@ def run_do_pymc(
             ).items():
                 replacements[data_name] = columns.astype(gen_model[data_name].dtype)
 
-    if kind == "mean":
-        with _forced_generative_carry(gen_model):
-            do_model = pm.do(gen_model, replacements)
+    with _forced_generative_carry(gen_model):
+        intervened_model = _replace_observed_latent_predictors(
+            gen_model, scaled_interventions
+        )
+        do_model = pm.do(intervened_model, replacements)
 
+    if kind == "mean":
         mean_det_names: dict[str, str] = {}
         expr_replacements: dict[Any, Any] = {}
         # Block members read the parent's structural mean, not its free RV.
-        # pm.do already replaced the RV, which non-block equations read.
+        # pm.do already replaced named RVs, which non-block equations read,
+        # and both forms of any held latent or block member.
         for var, arr in scaled_interventions.items():
-            if var in block_vars or var in latent:
+            if var in latent or var in block_vars:
                 continue
             family = families.get(var, "")
             node_name = (
@@ -1958,7 +1977,9 @@ def run_do_pymc(
                             )
                     if binding:
                         expr_replacements.update(binding)
-                    elif var in do_model.named_vars:
+                    elif (
+                        var not in deterministic_latents and var in do_model.named_vars
+                    ):
                         model_var = do_model[var]
                         if model_var.dtype.startswith("float"):
                             expr_replacements[model_var] = response_expr
@@ -2008,14 +2029,12 @@ def run_do_pymc(
 
         return DoResult(ds=xr.Dataset(data_vars))
 
-    with _forced_generative_carry(gen_model):
-        do_model = pm.do(gen_model, replacements)
     with warnings.catch_warnings():
         warnings.filterwarnings(
             "ignore", message="Could not extract data from symbolic observation"
         )
         ppc_kwargs = _residual_predictive_sample_kwargs(
-            gen_model, do_model, graph_info, set
+            gen_model, do_model, graph_info, set, deterministic_latents
         )
         with do_model:
             ppc = pm.sample_posterior_predictive(
@@ -2052,7 +2071,11 @@ def run_do_pymc(
             predictive_vars[var] = ones * _business_exog_value(
                 var, data, subgroup_indices, scaling_factors
             )
-        elif (src := _predictive_source(ppc, extra_det, var)) is not None:
+        elif (
+            src := _predictive_source(
+                ppc, extra_det, var, deterministic_latent=var in deterministic_latents
+            )
+        ) is not None:
             src = _to_business_units(var, src, data, scaling_factors)
             if subgroup_indices is not None:
                 src = src.isel({_obs_dims(src)[0]: subgroup_indices})
@@ -2069,28 +2092,14 @@ def _panel_predictive_sample_kwargs(
     graph_info: GraphInfo,
     set: dict[str, float | np.ndarray],
     released: Collection[str] = (),
+    sparse_outcomes: tuple[str, ...] = (),
+    carry_noise: tuple[str, ...] = (),
 ) -> dict[str, Any]:
-    """Keyword args for ``sample_posterior_predictive`` on intervened scan panels.
-
-    Masked panel outcomes split into ``{var}_observed`` and
-    ``{var}_unobserved`` free RVs. After ``pm.do()`` changes upstream
-    nodes, PyMC freezes the unobserved imputations unless they are listed
-    in ``sample_vars``. We resample every ``*_unobserved`` imputation RV in
-    the do-model, not only those downstream of the intervention, so
-    predictive draws stay consistent with the intervened generative graph.
-    Requesting only ``sample_vars`` drops the merged outcome from
-    ``posterior_predictive``, so ``var_names`` must name the non-latent
-    endogenous variables we still read from the PPC output, including any
-    ``released`` intervention (NaN-padded, so read on its released steps).
-    Latents not in ``set`` are excluded from ``var_names`` and recovered through
-    ``compute_deterministics`` with the fitted posterior (including
-    ``innovations_{var}`` for stochastic latents), not fresh process noise.
-    """
-    if not set:
+    """Keep scan outcomes in the output when refreshing their process noise."""
+    if not sparse_outcomes:
         return {}
-    unobs = [rv.name for rv in do_model.free_RVs if rv.name.endswith("_unobserved")]
-    if not unobs:
-        return {}
+    free_names = {rv.name for rv in do_model.free_RVs}
+    sample_vars = sorted({*carry_noise, *sparse_outcomes} & free_names)
     var_names = [
         var
         for var in graph_info.topological_order
@@ -2099,8 +2108,8 @@ def _panel_predictive_sample_kwargs(
         and var not in graph_info.latent
     ]
     if not var_names:
-        return {"sample_vars": unobs}
-    return {"sample_vars": unobs, "var_names": var_names}
+        return {"sample_vars": sample_vars}
+    return {"sample_vars": sample_vars, "var_names": var_names}
 
 
 def _simulation_labels(innovations: xr.Dataset | None) -> tuple[Any, ...] | None:
@@ -2676,7 +2685,12 @@ def run_do_panel_unified(
                     progressbar=False,
                     random_seed=random_seed,
                     **_panel_predictive_sample_kwargs(
-                        do_model, graph_info, set, released
+                        do_model,
+                        graph_info,
+                        set,
+                        released,
+                        sparse_outcomes=scan_info.sparse_outcomes,
+                        carry_noise=scan_info.carry_noise,
                     ),
                 )
 
@@ -2699,6 +2713,7 @@ def run_do_panel_unified(
     time_idx = (
         np.array(scan_info.time_values) if scan_info.time_values else np.arange(n_times)
     )
+    sampled = ppc.children.get("posterior_predictive")
     predictive_vars: dict[str, xr.DataArray] = {}
 
     for var in graph_info.topological_order:
@@ -2709,8 +2724,8 @@ def run_do_panel_unified(
             filled = _panel_unspecified_exog(var, ones, data, scaling_factors)
             if filled is not None:
                 predictive_vars[var] = filled
-        elif var in ppc.posterior_predictive:
-            recovered = ppc.posterior_predictive[var]
+        elif sampled is not None and var in sampled:
+            recovered = sampled[var]
         elif latent_det is not None and (
             (var if var in stochastic_latent else f"mu_{var}") in latent_det
         ):

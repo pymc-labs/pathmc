@@ -225,6 +225,7 @@ The DSL is lavaan-inspired:
 - Configure custom priors via `Prior` objects from `pymc_extras`.
 - Run `fit()` with PyMC's NUTS sampler (or `nutpie` / `numpyro` via
   the `samplers` extra).
+
 - Query `ate`/`cate`/`att`/`atu`/`prob`/`effect` with full posterior
   uncertainty.
 - Fit a DAG-derived backdoor adjustment model via `adjustment_model()`
@@ -283,6 +284,12 @@ The DSL is lavaan-inspired:
   / `families=` to `model()`.
 
 ## Patterns
+
+### Select a sampling backend
+
+Use `m.fit(nuts_sampler="pymc", ...)`, `m.fit(nuts_sampler="numpyro", ...)`, or `m.fit(nuts_sampler="nutpie", backend="numba", ...)` / `backend="jax"`. Nutpie's compiler backend and gradient backend are separate: JAX autodifferentiation uses `compile_kwargs={"gradient_backend": "jax"}`.
+
+Sparse stochastic AR(1) panels with one and three units are tested on CPU with float64 using PyMC 6.3.2, PyTensor 3.3.6, nutpie 0.16.10, NumPyro 0.21.0, and JAX 0.10.1. Nutpie supports imputation in these tested cases. Use short fits to check execution. When comparing samplers, check multiple-chain convergence diagnostics and end-to-end effective samples per second. Keep the singleton unit axis and rebuild the model when the number of units or periods changes.
 
 ### Inspect before sampling (data-free DAG exploration)
 

@@ -184,12 +184,18 @@ include_in_header:
           if (!vb || !vb.width || !vb.height) return;
           svg.removeAttribute("height");
           svg.style.height = "auto";
+          svg.style.maxWidth = "100%";
           svg.style.maxHeight = "none";
           svg.style.aspectRatio = `${vb.width} / ${vb.height}`;
         });
       });
       </script>
       <style>
+      /* Quarto's retina PNGs carry fixed dimensions even in narrow columns. */
+      .cell-output-display img.figure-img {
+        max-width: 100%;
+        height: auto;
+      }
       /* great-docs sets figure.figure:has(.mermaid) { display: flex }, which
          lays the caption out beside the SVG and leaves the diagram at its
          intrinsic width. Stack the caption underneath a full-width diagram.
@@ -375,34 +381,37 @@ include_in_header:
   - text: |
       <script>
       /* README.md is also the GitHub and PyPI landing page, and both strip
-         iframes. Keep a thumbnail link there; on the docs homepage, replace
-         that link with a player. */
+         iframes. Keep thumbnail links there; on the docs homepage, replace
+         each with a player. */
       document.addEventListener("DOMContentLoaded", () => {
         if (!document.body.classList.contains("gd-homepage")) return;
-        const link = document.querySelector(
-          '#quarto-document-content a[href*="gvhBqd9Myi8"]:has(img)'
+        const links = document.querySelectorAll(
+          '#quarto-document-content a[href*="youtube.com/watch"]:has(img)'
         );
-        if (!link) return;
-        const frame = document.createElement("div");
-        frame.className = "ratio ratio-16x9";
-        const player = document.createElement("iframe");
-        const label = "An overview of pathmc: Bayesian structural causal modeling in PyMC";
-        player.src = "https://www.youtube-nocookie.com/embed/gvhBqd9Myi8";
-        // Quarto turns a title attribute into a tippy tooltip and removes it.
-        // aria-label is the accessible name that survives that pass.
-        player.setAttribute("aria-label", label);
-        player.setAttribute(
-          "allow",
-          "accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
-        );
-        player.setAttribute("allowfullscreen", "");
-        player.setAttribute("loading", "lazy");
-        player.setAttribute("referrerpolicy", "strict-origin-when-cross-origin");
-        frame.appendChild(player);
-        // The thumbnail link is inside a paragraph; replacing only the anchor
-        // would nest the ratio div in a p.
-        const slot = link.closest("p") || link;
-        slot.replaceWith(frame);
+        links.forEach((link) => {
+          const videoId = new URL(link.href).searchParams.get("v");
+          if (!videoId) return;
+          const frame = document.createElement("div");
+          frame.className = "ratio ratio-16x9";
+          const player = document.createElement("iframe");
+          const label = link.querySelector("img")?.alt || "YouTube video";
+          player.src = `https://www.youtube-nocookie.com/embed/${videoId}`;
+          // Quarto turns a title attribute into a tippy tooltip and removes it.
+          // aria-label is the accessible name that survives that pass.
+          player.setAttribute("aria-label", label);
+          player.setAttribute(
+            "allow",
+            "accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
+          );
+          player.setAttribute("allowfullscreen", "");
+          player.setAttribute("loading", "lazy");
+          player.setAttribute("referrerpolicy", "strict-origin-when-cross-origin");
+          frame.appendChild(player);
+          // The thumbnail link is inside a paragraph; replacing only the anchor
+          // would nest the ratio div in a p.
+          const slot = link.closest("p") || link;
+          slot.replaceWith(frame);
+        });
       });
       </script>
 
