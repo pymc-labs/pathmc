@@ -97,12 +97,11 @@ from pathmc.panel import (
 from pathmc._warnings import _user_stacklevel
 from pathmc.measurement import (
     _check_identification,
-    endogenous_factors,
-    expand_measurements,
     identification_warnings,
 )
 from pathmc.parse import Spec, parse_spec
 from pathmc.sem import check_formulation, compile_marginal
+from pathmc.sem_spec import ResolvedMeasurement, resolve_measurement
 from pathmc.sem_report import SEMReport
 from pathmc.sem_results import FitMeasures
 from pathmc.refute import PlaceboRefutationResult, refute_placebo as _refute_placebo
@@ -578,6 +577,7 @@ class PathModel:
         self._initial_explicit = initial_explicit
         self._initial_baseline: InitialBaseline | None = None
         self._construction: dict[str, Any] | None = None
+        self._measurement: ResolvedMeasurement | None = None
         self._query_cache = QueryCache()
         # Fit-time data-basis state. Later compiles (predictions, set_priors)
         # replay it so knots are not recomputed on a query frame.
@@ -1625,15 +1625,15 @@ class PathModel:
             If an equation is nonlinear, a variable is non-Gaussian, or (with
             ``fit=True``) the data have missing values.
         """
-        from pathmc.measurement import unit_variance_factors
         from pathmc.sem_report import SEMReport
         from pathmc.sem_results import free_parameter_count, parameter_frame
 
         idata = self._require_measurement_model("sem_report")
         assert self._data is not None
+        assert self._measurement is not None
         table = parameter_frame(self._sem_rows(idata), hdi_prob=hdi_prob)
-        identification = (self._construction or {}).get("identification", "marker")
-        unit = unit_variance_factors(self._spec)
+        identification = self._measurement.identification
+        unit = self._measurement.unit_factors
         if identification == "marker" and unit:
             identification = f"marker; unit variance: {', '.join(sorted(unit))}"
         post = idata["posterior"]
@@ -3959,8 +3959,8 @@ def _prepare_measurement_model(
     pooling: str | dict | None,
     scaling: Scaling | ScalingFactors | None,
     identification: str,
-) -> tuple[Spec, dict[str, str]]:
-    """Validate a measurement model and expand ``=~`` into regressions.
+) -> tuple[ResolvedMeasurement, dict[str, str]]:
+    """Validate a measurement model and resolve its ``=~`` statements once.
 
     Endogenous factors default to ``latent_normal``: their equation carries a
     disturbance, as in lavaan. Identification heuristics are reported as
@@ -3974,12 +3974,12 @@ def _prepare_measurement_model(
             )
     for message in identification_warnings(spec, identification):
         warnings.warn(message, UserWarning, stacklevel=_user_stacklevel())
+    resolved = resolve_measurement(spec, identification)
     merged = dict(families or {})
-    for factor in endogenous_factors(spec):
+    for factor in sorted(resolved.endogenous_factors):
         merged.setdefault(factor, "latent_normal")
-    expanded = expand_measurements(spec, identification)
-    _reject_nonlinear_factor_terms(expanded)
-    return expanded, merged
+    _reject_nonlinear_factor_terms(resolved.spec)
+    return resolved, merged
 
 
 def _reject_nonlinear_factor_terms(spec: Spec) -> None:
@@ -4178,9 +4178,10 @@ def model(
                 "formulation= applies to measurement models only, and this "
                 "specification has no '=~' statement. Omit formulation=."
             )
+    measurement: ResolvedMeasurement | None = None
     if spec.measurements:
         formulation = formulation or "marginal"
-        spec, families = _prepare_measurement_model(
+        measurement, families = _prepare_measurement_model(
             spec,
             families,
             panel=panel,
@@ -4188,6 +4189,7 @@ def model(
             scaling=scaling,
             identification=identification,
         )
+        spec = measurement.spec
 
     nw_data = nw.from_native(data, eager_only=True) if data is not None else None
     categorical_vars: set[str] = set()
@@ -4312,6 +4314,7 @@ def model(
         initial_explicit=initial is not None or _initial_internal is not None,
         formulation=formulation,
     )
+    path_model._measurement = measurement
     path_model._construction = {
         "spec_string": spec_string,
         "families": families,
@@ -4587,7 +4590,7 @@ def simulate(
     spec = parse_spec(spec_string)
     _check_identification(identification)
     if spec.measurements:
-        spec, families = _prepare_measurement_model(
+        measurement, families = _prepare_measurement_model(
             spec,
             families,
             panel=panel,
@@ -4595,6 +4598,7 @@ def simulate(
             scaling=scaling,
             identification=identification,
         )
+        spec = measurement.spec
     latent_set = set(latent) if latent else set()
     endogenous_lhs = [reg.lhs for reg in spec.regressions]
     endo_set = set(endogenous_lhs)
@@ -5012,7 +5016,7 @@ def simulate_params_template(
     spec = parse_spec(spec_string)
     _check_identification(identification)
     if spec.measurements:
-        spec, families = _prepare_measurement_model(
+        measurement, families = _prepare_measurement_model(
             spec,
             families,
             panel=panel,
@@ -5020,6 +5024,7 @@ def simulate_params_template(
             scaling=scaling,
             identification=identification,
         )
+        spec = measurement.spec
     _reject_within_block_directed_edges(spec, caller="simulate_params_template")
     validate_scaling_config(scaling)
     latent_set = set(latent) if latent else set()

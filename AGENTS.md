@@ -50,6 +50,7 @@ pathmc/
   priors.py       # default_priors(), merge_priors(); Prior-based config
   residuals.py    # Residual covariance structures (LKJ Cholesky, pluggable)
   measurement.py  # =~ expansion, factor names, identification warnings (Spec only)
+  sem_spec.py     # ResolvedMeasurement: =~ decisions resolved once per model
   factor_scale.py # Raw (sampled) vs reported factor-scale parameter names
   sem.py          # RAM matrices, implied moments, marginal SEM likelihood
   sem_results.py  # Parameter table, fit measures, factor scores (NumPy)

@@ -271,10 +271,18 @@ def expand_measurements(spec: Spec, identification: str = "marker") -> Spec:
 
 
 def endogenous_factors(spec: Spec) -> set[str]:
-    """Factors that are the outcome of a structural or second-order equation."""
+    """Factors that are the outcome of a structural or second-order equation.
+
+    Read from the statements as written, so it needs no expansion and does
+    not depend on identification: a factor regressed on something
+    (``F ~ x``) or measured by a higher-order factor (``G =~ F + ...``).
+    """
     factors = {m.factor for m in spec.measurements}
-    expanded = expand_measurements(spec) if spec.measurements else spec
-    return {reg.lhs for reg in expanded.regressions if reg.lhs in factors}
+    structural = {reg.lhs for reg in spec.regressions if reg.lhs in factors}
+    second_order = {
+        t.variable for m in spec.measurements for t in m.indicators
+    } & factors
+    return structural | second_order
 
 
 def identification_warnings(spec: Spec, identification: str = "marker") -> list[str]:
@@ -293,10 +301,10 @@ def identification_warnings(spec: Spec, identification: str = "marker") -> list[
     """
     if not spec.measurements:
         return []
-    info = measurement_info(spec, identification)
     expanded = expand_measurements(spec, identification)
+    info = measurement_info(expanded)
     factors = set(info.latent_factors)
-    endogenous = endogenous_factors(spec)
+    endogenous = endogenous_factors(expanded)
     exogenous = factors - endogenous
     structural = {
         reg.lhs: [t.variable for t in reg.terms if t.variable in factors]
@@ -356,8 +364,9 @@ def identification_warnings(spec: Spec, identification: str = "marker") -> list[
     )
     n_exo = len(exogenous)
     factor_variances = n_exo * (n_exo + 1) // 2 + len(endogenous)
-    if identification == "std_lv":
-        factor_variances -= len(factors)
+    # Unit-variance factors (std_lv, or every loading freed with NA*) keep
+    # their covariances but not their variances.
+    factor_variances -= len(unit_variance_factors(expanded))
     pairs = {
         tuple(sorted((rc.var1, rc.var2)))
         for rc in expanded.residual_covs

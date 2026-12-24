@@ -144,7 +144,6 @@ def test_conditional_pair_likelihood_reads_the_imputed_parent():
 # P1-2 -----------------------------------------------------------------------
 
 
-@pytest.mark.xfail(strict=True, reason="#775 P1-2: std_lv re-expanded as marker")
 @pytest.mark.parametrize("formulation", ["marginal", "conditional"])
 def test_std_lv_labeled_first_loading_is_free(formulation):
     df = _frame(["y1", "y2", "y3"])
@@ -212,7 +211,6 @@ def test_free_count_includes_a_stochastic_latent_disturbance():
     assert sr.free_parameter_count(m._spec, m._graph_info) == 14
 
 
-@pytest.mark.xfail(strict=True, reason="#775 P2-4: t-rule uses the global mode")
 def test_t_rule_counts_an_na_factor_as_unit_variance():
     # NA* frees y1, so F has unit variance: 3 loadings + 3 intercepts + 3
     # residual SDs = 9 free parameters against 3*4/2 + 3 = 9 moments.
