@@ -201,4 +201,4 @@ The average treatment effect of a unit shift equals the corresponding entry of `
 
 ## Not supported yet
 
-Multi-group models, equality constraints across groups, free latent means, missing data under the marginal likelihood, panel data, `scaling=`, interactions or transforms of a factor, and `falsify()`, `refute_placebo()`, `sensitivity()` and `counterfactual()` on measurement models. See the [examples](../docs/examples/latent-variables/cfa_holzinger_swineford.qmd) for complete analyses of three classic datasets.
+Multi-group models, equality constraints across groups, free latent means, missing data under the marginal likelihood, a path between the two members of a `~~` pair when the parent has missing values (`formulation="conditional"` raises; drop those rows or the path), panel data, `scaling=`, interactions or transforms of a factor, and `falsify()`, `refute_placebo()`, `sensitivity()` and `counterfactual()` on measurement models. See the [examples](../docs/examples/latent-variables/cfa_holzinger_swineford.qmd) for complete analyses of three classic datasets.

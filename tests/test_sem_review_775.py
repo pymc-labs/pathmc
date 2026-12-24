@@ -63,16 +63,21 @@ def _with_posterior(m: pathmc.PathModel, n_draws: int = 3) -> pathmc.PathModel:
     return m
 
 
+def _constrained_to_value(pmodel, rv, values: dict[str, np.ndarray]) -> np.ndarray:
+    value = np.asarray(values[rv.name], dtype=float)
+    transform = pmodel.rvs_to_transforms.get(rv)
+    if transform is not None:
+        value = transform.forward(pt.as_tensor(value), *rv.owner.inputs).eval()
+    return value
+
+
 def _model_logp(pmodel, values: dict[str, np.ndarray]) -> float:
     """Joint log density of every term, free RVs set on the constrained scale."""
     logp = pmodel.compile_logp(jacobian=False)
-    point = {}
-    for rv in pmodel.free_RVs:
-        value = np.asarray(values[rv.name], dtype=float)
-        transform = pmodel.rvs_to_transforms.get(rv)
-        if transform is not None:
-            value = transform.forward(pt.as_tensor(value), *rv.owner.inputs).eval()
-        point[pmodel.rvs_to_values[rv].name] = value
+    point = {
+        pmodel.rvs_to_values[rv].name: _constrained_to_value(pmodel, rv, values)
+        for rv in pmodel.free_RVs
+    }
     return float(logp(point))
 
 
@@ -135,10 +140,43 @@ def test_pair_oracle_matches_the_likelihood_without_a_path():
     assert observed == pytest.approx(expected, rel=1e-8, abs=1e-10)
 
 
-@pytest.mark.xfail(strict=True, reason="#775 P1-1: imputed parent dropped")
-def test_conditional_pair_likelihood_reads_the_imputed_parent():
-    observed, expected = _pair_logp_change(PAIR_WITH_PATH, path=2.0)
-    assert observed == pytest.approx(expected, rel=1e-8, abs=1e-10)
+def test_conditional_pair_rejects_a_path_from_an_imputed_member():
+    # The pair's joint density would need the imputed y1 inside itself.
+    df = _frame(["y1", "y2", "y3", "y4"])
+    df.loc[0, "y1"] = np.nan
+    with pytest.raises(NotImplementedError, match=r"'y2' regresses on 'y1'.*missing"):
+        _quiet_model(PAIR_WITH_PATH, df, formulation="conditional")
+
+
+def test_conditional_pair_with_a_path_reads_observed_parent():
+    # With y1 observed the pair density is the bivariate normal of the
+    # structural residuals y1 - mu1 and y2 - mu2 - 2*y1.
+    df = _frame(["y1", "y2", "y3", "y4"])
+    m = _quiet_model(PAIR_WITH_PATH, df, formulation="conditional")
+    pmodel = m._pymc_model
+    values = _random_raw(pmodel, 0)
+    names = ["beta_y1", "beta_y2", "F", "sigma_y1", "sigma_y2"]
+    reported = _evaluate(pmodel, values, [*names, "rescov_load_a", "rescov_load_b"])
+    a = float(reported["rescov_load_a"][0])
+    b = float(reported["rescov_load_b"][0])
+    theta = np.array([
+        [reported["sigma_y1"] ** 2 + a**2, a * b],
+        [a * b, reported["sigma_y2"] ** 2 + b**2],
+    ])
+    preds = list(pmodel.coords["y2_predictors"])
+    beta_y2 = dict(zip(preds, np.asarray(reported["beta_y2"]), strict=True))
+    f = np.asarray(reported["F"])
+    y1, y2 = df["y1"].to_numpy(), df["y2"].to_numpy()
+    mu1 = float(np.asarray(reported["beta_y1"])[0]) + f  # marker loading 1
+    mu2 = beta_y2["Intercept"] + beta_y2["F"] * f + 2.0 * y1
+    residuals = np.column_stack([y1 - mu1, y2 - mu2])
+    expected = stats.multivariate_normal(np.zeros(2), theta).logpdf(residuals).sum()
+    logp = pmodel.compile_logp(vars=[pmodel["y1_y2_obs"]], jacobian=False)
+    point = {
+        pmodel.rvs_to_values[rv].name: _constrained_to_value(pmodel, rv, values)
+        for rv in pmodel.free_RVs
+    }
+    assert float(logp(point)) == pytest.approx(expected, rel=1e-8)
 
 
 # P1-2 -----------------------------------------------------------------------

@@ -2044,6 +2044,7 @@ def _compile_block_member(
         else:
             estimation_parents = dict(endogenous_rvs)
             predictors = _predictor_names_in_mu_spec(ms)
+            _reject_incomplete_parent_in_block(var, predictors, block, sparse_data)
             incomplete_block_parents = {
                 parent
                 for parent in predictors
@@ -2063,6 +2064,31 @@ def _compile_block_member(
             data_dict = {name: data[name].to_numpy() for name in block_sorted}
             structure.emit(block_sorted, member_means, data_dict, priors, observed=True)
     return joint, created_name
+
+
+def _reject_incomplete_parent_in_block(
+    var: str,
+    predictors: Collection[str],
+    block: set[str],
+    sparse_data: Mapping[str, Any],
+) -> None:
+    """Refuse a parent with missing values inside its child's ``~~`` group.
+
+    The group's joint density reads the realized parent, but a missing
+    parent value is imputed inside that same density, so the child's mean
+    cannot see it.
+    """
+    missing = sorted(p for p in predictors if p in block and p in sparse_data)
+    if not missing:
+        return
+    listed = ", ".join(f"'{p}'" for p in missing)
+    raise NotImplementedError(
+        f"'{var}' regresses on {listed} inside the same residual covariance "
+        f"(~~), and {listed} has missing values. The pair's joint density "
+        "would need the imputed value inside itself, which is not "
+        "implemented. Drop the rows where it is missing, or remove the "
+        "path or the ~~ statement."
+    )
 
 
 def _create_beta(
