@@ -167,7 +167,6 @@ doubled := a * 2
 """
 
 
-@pytest.mark.xfail(strict=True, reason="#775 P1-3: effects miss the anchor")
 @pytest.mark.parametrize("formulation", ["marginal", "conditional"])
 def test_effects_read_the_std_lv_anchor_draws(formulation):
     df = _frame(["y1", "y2", "y3", "y4"])
@@ -179,13 +178,24 @@ def test_effects_read_the_std_lv_anchor_draws(formulation):
     anchor = m._idata["posterior"]["lambda_marker_F"].to_numpy().reshape(-1)
     table = m.parameter_table().set_index("label")
     assert table.loc["a", "mean"] == pytest.approx(anchor.mean())
-    for name in ("a", "F -> y2"):
-        draws = np.asarray(m.effect(name).draws).reshape(-1)
-        np.testing.assert_allclose(draws, anchor)
-    doubled = np.asarray(m.effect("doubled").draws).reshape(-1)
-    np.testing.assert_allclose(doubled, 2.0 * anchor)
+    path = np.asarray(m.effect("F -> y2").draws).reshape(-1)
+    np.testing.assert_allclose(path, anchor)
+    # effect() takes paths; labels and := parameters are summarised here.
     summary = m.effects_summary()
     assert summary.loc["a", "mean"] == pytest.approx(anchor.mean())
+    assert summary.loc["a", "sd"] == pytest.approx(anchor.std(), rel=1e-6)
+    assert summary.loc["doubled", "mean"] == pytest.approx(2.0 * anchor.mean())
+    assert summary.loc["doubled", "sd"] == pytest.approx(2.0 * anchor.std(), rel=1e-6)
+
+
+def test_effect_names_the_summary_for_a_label():
+    m = _with_posterior(
+        _quiet_model(
+            STD_LV_ANCHOR, _frame(["y1", "y2", "y3", "y4"]), identification="std_lv"
+        )
+    )
+    with pytest.raises(ValueError, match="effects_summary"):
+        m.effect("a")
 
 
 # P2-4 -----------------------------------------------------------------------

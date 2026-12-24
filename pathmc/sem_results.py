@@ -237,9 +237,8 @@ def term_values(
         ``(lhs, variable)`` to ``(draws of shape (chain, draw), fixed,
         label)``. Intercepts use the variable ``"1"``.
     """
-    from pathmc.compile import predictor_coordinate
+    from pathmc.effects import coefficient_draws, coefficient_source
 
-    shape = _sample_shape(posterior)
     anchors = sign_anchors(spec)
     values: dict[tuple[str, str], tuple[np.ndarray, bool, str | None]] = {}
     for reg in spec.regressions:
@@ -256,15 +255,9 @@ def term_values(
                 None,
             )
         for term in reg.terms:
-            if term.variable in anchors.get(reg.lhs, set()):
-                draws = _draws(posterior, f"lambda_marker_{term.variable}")
-                fixed = False
-            elif term.fixed_value is not None:
-                draws = np.full(shape, float(term.fixed_value))
-                fixed = True
-            else:
-                draws = _beta_draws(posterior, reg.lhs, predictor_coordinate(reg, term))
-                fixed = False
+            source = coefficient_source(reg, term, anchors)
+            draws = np.asarray(coefficient_draws(posterior, source), dtype=float)
+            fixed = source.kind == "fixed"
             values[(reg.lhs, term.variable)] = (draws, fixed, term.label)
     return values
 

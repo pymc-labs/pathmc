@@ -1057,6 +1057,13 @@ class PathModel:
         with sampling_model, _observed_carry(sampling_model, False):
             return pm.sample_prior_predictive(**kwargs)
 
+    @property
+    def _sign_anchors(self) -> Mapping[str, frozenset[str]]:
+        """The resolved measurement model's sign anchors; empty for path models."""
+        if self._measurement is None:
+            return {}
+        return self._measurement.sign_anchors
+
     def summary(self, *, raw: bool = False) -> pd.DataFrame:
         """Return a posterior summary table.
 
@@ -1163,6 +1170,7 @@ class PathModel:
             idata,
             scaling_factors=self._scaling_factors,
             data=self._data,
+            sign_anchors=self._sign_anchors,
         )
 
     def standardized(self) -> pd.DataFrame:
@@ -1210,6 +1218,7 @@ class PathModel:
             latent=self._latent,
             families=self._families,
             scaling_factors=self._scaling_factors,
+            sign_anchors=self._sign_anchors,
         )
 
     def _standardized_from_table(self) -> pd.DataFrame:
@@ -1723,6 +1732,7 @@ class PathModel:
             families=self._families,
             scaling_factors=self._scaling_factors,
             data=self._data,
+            sign_anchors=self._sign_anchors,
         )
 
     def fit(
