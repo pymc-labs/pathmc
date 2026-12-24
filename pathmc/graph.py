@@ -96,6 +96,16 @@ class GraphInfo:
         ug.add_edges_from(self.residual_pairs)
         return [set(c) for c in nx.connected_components(ug)]
 
+    @property
+    def joint_residual_groups(self) -> list[set[str]]:
+        """Every group of variables whose residuals are drawn jointly.
+
+        The path-model ``~~`` blocks and the components of the pairwise
+        measurement-model covariances. Forward sampling draws each group
+        once per row, so a predictive model must name every member.
+        """
+        return [*self.residual_blocks, *self.pair_blocks]
+
     def is_measurement_edge(self, source: str, target: str) -> bool:
         """Return True if *source* is a factor measured by *target*."""
         return bool(self._dag.get_edge_data(source, target, {}).get("measurement"))

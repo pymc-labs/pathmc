@@ -279,16 +279,20 @@ def test_t_rule_counts_an_na_factor_as_unit_variance():
 # P2-5 -----------------------------------------------------------------------
 
 
-@pytest.mark.xfail(strict=True, reason="#775 P2-5: prior predictive misses members")
-def test_prior_predictive_names_every_indicator():
+@pytest.mark.parametrize("formulation", ["marginal", "conditional"])
+def test_prior_predictive_names_every_indicator(formulation):
+    # The generative model draws outcomes as free variables, so a path
+    # model's prior draws sit in the ``prior`` group; indicators follow it.
     m = _quiet_model(
-        "F =~ y1 + y2 + y3 + y4\ny1 ~~ y2", _frame(["y1", "y2", "y3", "y4"])
+        "F =~ y1 + y2 + y3 + y4\ny1 ~~ y2",
+        _frame(["y1", "y2", "y3", "y4"]),
+        formulation=formulation,
     )
     prior = m.sample_prior_predictive(draws=5, random_seed=0)
-    assert {"y1", "y2", "y3", "y4"} <= set(prior["prior_predictive"].data_vars)
+    assert {"y1", "y2", "y3", "y4"} <= set(prior["prior"].data_vars)
+    assert "y1_y2_obs" not in prior["prior_predictive"].data_vars
 
 
-@pytest.mark.xfail(strict=True, reason="#775 P2-5: factor covariance drawn twice")
 def test_graph_draws_one_edge_per_factor_covariance():
     m = _quiet_model("F1 =~ y1 + y2 + y3\nF2 =~ y4 + y5 + y6\nF1 ~~ F2")
     edges = [

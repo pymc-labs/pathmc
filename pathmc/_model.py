@@ -679,9 +679,7 @@ class PathModel:
             replay_states=self._frozen_basis_states,
         )
 
-        block_vars = set().union(
-            *self._graph_info.residual_blocks, *self._graph_info.pair_blocks
-        )
+        block_vars = set().union(*self._graph_info.joint_residual_groups)
 
         scan_info = getattr(self._gen_model, "_pathmc_panel_scan", None)
 
@@ -1021,7 +1019,9 @@ class PathModel:
         assert self._gen_model is not None
         assert self._data is not None
         sampling_model = self._gen_model
-        if (
+        if self._measurement is not None:
+            sampling_model = self._predictive_gen_model()
+        elif (
             self._graph_info.residual_blocks
             and getattr(self._gen_model, "_pathmc_panel_scan", None) is None
         ):
@@ -2464,16 +2464,15 @@ class PathModel:
         """
         assert self._gen_model is not None
         assert self._data is not None
-        observed_pairs = any(
-            block - self._latent for block in self._graph_info.pair_blocks
+        observed_groups = any(
+            group - self._latent for group in self._graph_info.joint_residual_groups
         )
         scan = getattr(self._gen_model, "_pathmc_panel_scan", None)
         if scan is not None:
             if scan.gaussian_states or not scan.sparse_outcomes:
                 return self._gen_model
         elif not (
-            self._graph_info.residual_blocks
-            or observed_pairs
+            observed_groups
             or bool(getattr(self._gen_model, "_pathmc_sparse_outcomes", ()))
         ):
             return self._gen_model

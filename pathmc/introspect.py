@@ -468,18 +468,20 @@ def build_graph_description(
                 edges.append(GraphEdge(term.variable, reg.lhs, label=edge_label))
             drawn_edges.add((term.variable, reg.lhs))
 
-    for rc in spec.residual_covs:
-        edges.append(
-            GraphEdge(rc.var1, rc.var2, label="~~", style="dashed", direction="both")
-        )
     order = {name: i for i, name in enumerate(graph_info.topological_order)}
+    covariances = [(rc.var1, rc.var2) for rc in spec.residual_covs]
     for block in graph_info.factor_cov_blocks:
         members = sorted(block, key=order.__getitem__)
-        for i, a in enumerate(members):
-            edges.extend(
-                GraphEdge(a, b, label="~~", style="dashed", direction="both")
-                for b in members[i + 1 :]
-            )
+        covariances.extend(
+            (a, b) for i, a in enumerate(members) for b in members[i + 1 :]
+        )
+    # An explicit ``F1 ~~ F2`` restates the implicit exogenous-factor block.
+    drawn_covariances: set[frozenset[str]] = set()
+    for a, b in covariances:
+        if frozenset((a, b)) in drawn_covariances:
+            continue
+        drawn_covariances.add(frozenset((a, b)))
+        edges.append(GraphEdge(a, b, label="~~", style="dashed", direction="both"))
 
     return GraphDescription(tuple(nodes), tuple(edges))
 
