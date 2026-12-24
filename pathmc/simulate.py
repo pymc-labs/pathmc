@@ -1620,7 +1620,8 @@ def _residual_predictive_sample_kwargs(
     ]
     var_names = []
     for var in graph_info.topological_order:
-        if var not in graph_info.endogenous or var in intervened:
+        reported = var in graph_info.endogenous or var in graph_info.latent_factors
+        if not reported or var in intervened:
             continue
         if var not in deterministic_latents and var in do_model.named_vars:
             var_names.append(var)
@@ -1847,8 +1848,13 @@ def run_do_pymc(
 
     N = len(data)
     latent = graph_info.latent
+    # Factors are named RVs (or joint slices) whatever their family, so an
+    # exogenous factor, which has no family entry, is not a deterministic
+    # latent.
     deterministic_latents = {
-        var for var in latent if families.get(var) != "latent_normal"
+        var
+        for var in latent - graph_info.latent_factors
+        if families.get(var) != "latent_normal"
     }
 
     block_vars = {v for block in graph_info.residual_blocks for v in block}
@@ -1922,6 +1928,12 @@ def run_do_pymc(
             if observed_endogenous and not set and observed_outcome is not None
             else None
         )
+        # Mean queries read structural means, never per-row factor draws, so
+        # they agree whether or not the fit sampled factor scores.
+        for var in sorted(graph_info.latent_factors & graph_info.exogenous):
+            if var not in set and var in do_model.named_vars:
+                node = do_model[var]
+                expr_replacements[node] = pt.zeros(N, dtype=node.dtype)
         with do_model:
             for var in graph_info.topological_order:
                 if var in graph_info.endogenous and var not in set:
@@ -1994,6 +2006,8 @@ def run_do_pymc(
         for var in graph_info.topological_order:
             if var in set:
                 data_vars[var] = _broadcast_intervention(ones, set[var], N)
+            elif var in graph_info.latent_factors and var in graph_info.exogenous:
+                data_vars[var] = _broadcast_intervention(ones, 0.0, N)
             elif var in graph_info.exogenous:
                 if var in categorical_vars:
                     continue
@@ -2030,7 +2044,9 @@ def run_do_pymc(
     extra_det_names = [
         f"mu_{var}"
         for var in graph_info.topological_order
-        if var not in set and (var in latent or var in block_vars)
+        if var not in set
+        and (var in latent or var in block_vars)
+        and f"mu_{var}" in do_model.named_vars
     ]
     if extra_det_names:
         posterior_ds = _fill_missing_posterior_rvs(posterior(idata), do_model, N)
@@ -2049,7 +2065,7 @@ def run_do_pymc(
     for var in graph_info.topological_order:
         if var in set:
             predictive_vars[var] = _broadcast_intervention(ones, set[var], N)
-        elif var in graph_info.exogenous:
+        elif var in graph_info.exogenous and var not in graph_info.latent_factors:
             if var in categorical_vars:
                 continue
             predictive_vars[var] = ones * _business_exog_value(

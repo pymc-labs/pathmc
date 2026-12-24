@@ -21,6 +21,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
+import numpy as np
 from pymc_extras.prior import Prior
 
 from pathmc.parse import Spec, TransformCall
@@ -174,6 +175,9 @@ def default_priors(
                         term.basis.variable,
                     )
 
+    if spec.measurements:
+        _add_measurement_priors(spec, priors, data)
+
     # --- by_var structured pooling ---
     for name, entry in by_var_entries.items():
         if entry["kind"] == "coefficient":
@@ -192,6 +196,74 @@ def default_priors(
             priors[name] = per_cell
 
     return priors
+
+
+def _column_sd(data: Any | None, column: str) -> float:
+    """Sample SD of an observed column, or 1.0 without data."""
+    if data is None or column not in getattr(data, "columns", ()):
+        return 1.0
+    values = np.asarray(data[column].to_numpy(), dtype=float)
+    values = values[np.isfinite(values)]
+    sd = float(np.std(values, ddof=1)) if values.size > 1 else 0.0
+    return sd if sd > 0 else 1.0
+
+
+def _add_measurement_priors(spec: Spec, priors: PriorConfig, data: Any | None) -> None:
+    """Add raw factor-scale and residual-pair priors on each indicator's scale.
+
+    Factors are sampled with unit (disturbance) variance and an unrestricted
+    anchor loading (see :mod:`pathmc.factor_scale`), so the priors here are
+    on that raw scale: ``lambda_marker_{factor}_raw`` is the anchor's loading
+    on a unit-variance factor, scaled by the anchor's observed SD, and
+    ``beta_{var}_raw`` replaces ``beta_{var}`` in every equation whose
+    coefficients are rescaled. No factor has a ``sigma_{factor}`` prior.
+    Residual scales follow the observed SDs so indicators measured in
+    different units get comparable prior support.
+    """
+    from pathmc.factor_scale import RAW_SUFFIX
+    from pathmc.graph import build_graph
+    from pathmc.measurement import (
+        factor_anchors,
+        measurement_info,
+        rescaled_equations,
+        sem_variables,
+    )
+
+    info = measurement_info(spec)
+    factors = set(info.latent_factors)
+    observed = sem_variables(spec) - factors
+    for var in observed:
+        key = f"sigma_{var}"
+        if key in priors:
+            priors[key] = Prior("HalfNormal", sigma=_column_sd(data, var))
+    for factor in factors:
+        priors.pop(f"sigma_{factor}", None)
+    for lhs in rescaled_equations(spec):
+        if f"beta_{lhs}" in priors:
+            priors[f"beta_{lhs}{RAW_SUFFIX}"] = priors.pop(f"beta_{lhs}")
+
+    def _sd(var: str) -> float:
+        return 1.0 if var in factors else _column_sd(data, var)
+
+    for factor, anchor in factor_anchors(spec).items():
+        # A factor anchor relates two unit-variance factors; a standardised
+        # loading near 1 needs a raw loading of 2 or more.
+        sd = 2.0 if anchor.indicator in factors else _sd(anchor.indicator)
+        priors[f"lambda_marker_{factor}{RAW_SUFFIX}"] = Prior("Normal", mu=0, sigma=sd)
+
+    graph = build_graph(spec)
+    if graph.residual_pairs:
+        scales = [float(np.sqrt(_sd(a) * _sd(b))) for a, b in graph.residual_pairs]
+        sigma: Any = scales[0] if len(set(scales)) == 1 else np.asarray(scales)
+        suffix = (
+            RAW_SUFFIX if any({a, b} & factors for a, b in graph.residual_pairs) else ""
+        )
+        priors[f"rescov_load_a{suffix}"] = Prior(
+            "HalfNormal", sigma=sigma, dims="rescov_pairs"
+        )
+        priors[f"rescov_load_b{suffix}"] = Prior(
+            "Normal", mu=0, sigma=sigma, dims="rescov_pairs"
+        )
 
 
 def merge_priors(
@@ -223,9 +295,16 @@ def merge_priors(
     unknown = set(overrides) - set(defaults)
     if unknown:
         valid = sorted(defaults.keys())
+        raw = sorted(k for k in valid if k.endswith("_raw"))
+        hint = (
+            f" Measurement-model parameters are sampled on the unit-factor "
+            f"scale, so their priors use the raw names: {raw}."
+            if raw
+            else ""
+        )
         raise ValueError(
             f"Unknown prior key(s): {sorted(unknown)}. "
-            f"Valid keys for this model: {valid}"
+            f"Valid keys for this model: {valid}.{hint}"
         )
 
     merged = dict(defaults)

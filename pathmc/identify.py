@@ -86,12 +86,20 @@ def _with_residual_confounders(
     dag = graph_info.contemporaneous_dag
     latent = set(graph_info.latent)
 
-    if not graph_info.residual_blocks:
+    # Measurement-model pairs covary only pairwise, so each pair gets its own
+    # confounder; merging them into one block would connect members that no
+    # statement relates. Exogenous factors covary as one implicit block.
+    groups = [
+        *graph_info.residual_blocks,
+        *(set(pair) for pair in graph_info.residual_pairs),
+        *graph_info.factor_cov_blocks,
+    ]
+    if not groups:
         return dag, latent
 
     dag = dag.copy()
     used_names = set(dag.nodes)
-    for i, block in enumerate(graph_info.residual_blocks):
+    for i, block in enumerate(groups):
         if len(block) < 2:
             continue
         u = _fresh_latent_name(i, used_names)

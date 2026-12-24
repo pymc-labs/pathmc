@@ -1,0 +1,156 @@
+---
+title: "Stability of Alienation: a Panel SEM with Autocorrelated Errors"
+author:
+  - name: "Nathaniel Forde"
+description: "Wheaton's two-wave panel: how stable is alienation, and how much of that stability is really the same questions asked twice?"
+tags: [Latent Variables, Causal Inference, Mediation]
+image: thumbnails/sem_wheaton_stability.png
+jupyter: pathmc
+---
+
+Wheaton, Muthén, Alwin and Summers [-@wheaton1977assessing] followed 932 people in rural Illinois and measured their sense of **alienation** in 1967 and again in 1971. Alienation is a latent factor, measured each year by two survey scales: **anomia** (a sense that social norms have broken down) and **powerlessness**. Socioeconomic status in 1966 (**ses**) is a third factor, measured by years of schooling (`education`) and Duncan's socioeconomic index of occupation (`sei`).
+
+The question is how **stable** alienation is: how much of a person's alienation in 1971 is predicted by their alienation in 1967, once socioeconomic status is held fixed. That stability is the path `alien71 ~ alien67`.
+
+The study published only the covariance matrix of the six scales. The rows used here are synthetic: they reproduce that covariance matrix exactly, with zero means. Only their first two moments are real, which is all a linear SEM uses.
+
+```{python}
+import warnings
+
+import arviz as az
+import matplotlib.pyplot as plt
+import pandas as pd
+
+import pathmc
+from pathmc.paths import data_dir
+
+warnings.filterwarnings("ignore", category=FutureWarning)
+
+df = pd.read_csv(data_dir / "wheaton_1977.csv")
+df.cov().round(2)
+```
+
+## A first model
+
+Each year's alienation depends on socioeconomic status, and 1971 alienation also depends on 1967 alienation. The labels `a`, `b` and `c` name the three structural paths, and `:=` defines the indirect and total effects of socioeconomic status on 1971 alienation.
+
+```{python}
+measurement = """
+ses     =~ education + sei
+alien67 =~ anomia67 + powerless67
+alien71 =~ anomia71 + powerless71
+"""
+structural = """
+alien67 ~ a*ses
+alien71 ~ b*alien67 + c*ses
+indirect := a*b
+total := c + a*b
+"""
+plain = pathmc.model(measurement + structural, data=df)
+plain.graph()
+```
+
+`ses` has only two indicators. A factor with two indicators is not identified by its own measurement model. Here the structural paths identify it, because `ses` predicts both alienation factors.
+
+```{python}
+idata_plain = plain.fit(random_seed=3, progressbar=False)
+plain.fit_measures(random_seed=0)
+```
+
+The model fails its posterior predictive check: a PPP of 0 means that no dataset replicated from the posterior fits as badly as the real one. lavaan agrees, with a chi-square of 71.5 on 6 degrees of freedom.
+
+## The same questions, asked twice
+
+The same anomia questions were asked in 1967 and in 1971, and the same powerlessness questions. Whatever a scale picks up besides alienation, such as the wording of its questions or a respondent's way of answering them, is present at both waves. Each scale's 1967 residual therefore covaries with its 1971 residual. These are **autocorrelated errors**, and `~~` between two indicators frees exactly that covariance:
+
+```{python}
+autocorrelated = """
+anomia67 ~~ anomia71
+powerless67 ~~ powerless71
+"""
+wheaton = pathmc.model(measurement + structural + autocorrelated, data=df)
+idata_wheaton = wheaton.fit(random_seed=3, progressbar=False)
+wheaton.fit_measures(random_seed=0)
+```
+
+The PPP is now near one half. lavaan's chi-square falls to 4.7 on 4 degrees of freedom (p = 0.32). Leave-one-out cross-validation on the marginal likelihood also prefers the model with autocorrelated errors:
+
+```{python}
+az.compare(
+    {"plain": idata_plain, "autocorrelated errors": idata_wheaton},
+    var_name="sem_obs",
+)
+```
+
+The posterior mean of the chi-square column is larger than lavaan's statistic. lavaan evaluates it at the ML estimate, where it is smallest, while each posterior draw sits away from that point. The PPP compares each draw with replicates from the same draw, so that gap cancels.
+
+## Results
+
+```{python}
+report = wheaton.sem_report(random_seed=0)
+report
+```
+
+The estimates agree with lavaan's [@rosseel2012lavaan] ML solution within posterior uncertainty. For example, lavaan's `sei` loading is 5.22, its `anomia67 ~~ anomia71` covariance is 1.62, and its stability path is 0.607. The powerlessness covariance is small, and its interval includes zero. Almost all of the improvement in fit comes from the anomia scale.
+
+## How stable is alienation?
+
+The autocorrelated errors change the answer to the study's question. Without them, the only route from the 1967 scales to the 1971 scales runs through the factors, so the model attributes the persistent part of each scale to persistent alienation. The stability path absorbs it.
+
+```{python}
+def stability(m):
+    return m.standardized().loc[["a", "b", "c"], ["mean", "sd"]]
+
+
+pd.concat(
+    {"plain": stability(plain), "autocorrelated errors": stability(wheaton)},
+    axis=1,
+).round(3)
+```
+
+The standardised stability (`b`) falls from about 0.66 to about 0.57 once the shared measurement error is modelled. lavaan gives the same two values at its ML estimates. The direct effect of socioeconomic status on 1971 alienation (`c`) grows a little in magnitude, because the stability path carries less of the 1967 effect forward.
+
+```{python}
+# | label: fig-stability
+# | fig-cap: "Standardised structural paths, with and without autocorrelated measurement errors (posterior mean ± 2 SD)."
+paths = {
+    "a": "ses → alien67",
+    "b": "alien67 → alien71 (stability)",
+    "c": "ses → alien71",
+}
+fig, ax = plt.subplots(figsize=(7, 3))
+for offset, (m, label) in zip(
+    [-0.12, 0.12], [(plain, "plain"), (wheaton, "autocorrelated errors")]
+):
+    est = stability(m)
+    y = [i + offset for i in range(len(paths))]
+    ax.errorbar(est["mean"], y, xerr=2 * est["sd"], fmt="o", capsize=3, label=label)
+ax.set_yticks(range(len(paths)), list(paths.values()))
+ax.axvline(0, color="black", lw=0.8)
+ax.set(xlabel="standardised coefficient (std.all)")
+ax.invert_yaxis()
+ax.legend(loc="lower right")
+plt.tight_layout()
+plt.show()
+```
+
+## Effects of socioeconomic status
+
+Higher socioeconomic status in 1966 predicts lower alienation at both waves. The defined parameters split its effect on 1971 alienation into the part that runs through 1967 alienation (`indirect`) and the rest (`c`):
+
+```{python}
+wheaton.effects_summary().round(3)
+```
+
+About 60% of the total effect is indirect. Under the model's assumptions, `ate()` gives the same total effect as an intervention that raises socioeconomic status by one unit of `education`, the marker that sets the scale of `ses`:
+
+```{python}
+wheaton.ate("alien71", "ses", values=(0, 1))
+```
+
+## Summary
+
+- A factor measured by two indicators is identified by the structural paths that leave it.
+- In a panel, the same scale asked at two waves usually needs an autocorrelated error. `~~` between two indicators frees that one covariance.
+- Leaving the autocorrelation out does more than worsen the fit. It biases the substantive estimate, here overstating how stable alienation is.
+- The PPP and LOO both detect the missing covariance, and `sem_report()` and `standardized()` report the corrected solution with posterior uncertainty.

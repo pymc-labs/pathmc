@@ -1,0 +1,212 @@
+---
+title: "Confirmatory Factor Analysis: Holzinger and Swineford (1939)"
+author:
+  - name: "Nathaniel Forde"
+description: "Fit the classic three-factor CFA of nine ability tests, check it against lavaan, locate its misfit in the residual correlations, and free a cross-loading."
+tags: [Latent Variables]
+image: thumbnails/cfa_holzinger_swineford.png
+jupyter: pathmc
+---
+
+Holzinger and Swineford [-@holzinger1939study] gave nine ability tests to 301 seventh- and eighth-grade pupils. The tests are meant to measure three abilities, which nobody observes directly:
+
+- **visual**: visual perception (`x1`), cubes (`x2`) and lozenges (`x3`);
+- **textual**: paragraph comprehension (`x4`), sentence completion (`x5`) and word meaning (`x6`);
+- **speed**: speeded addition (`x7`), speeded counting of dots (`x8`) and speeded discrimination of capital letters (`x9`).
+
+A confirmatory factor analysis (CFA) writes that claim down as a model and checks it against the data. This notebook does three things:
+
+1. fits the three-factor CFA and compares it with lavaan's published fit;
+2. finds where the model fails, from the residual correlations and a posterior predictive check;
+3. frees one cross-loading and compares the two models.
+
+```{python}
+import warnings
+
+import arviz as az
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+
+import pathmc
+from pathmc.paths import data_dir
+
+warnings.filterwarnings("ignore", category=FutureWarning)
+
+df = pd.read_csv(data_dir / "holzinger_swineford_1939.csv")
+tests = [f"x{i}" for i in range(1, 10)]
+df[tests].describe().T[["mean", "std", "min", "max"]].round(2)
+```
+
+## The three-factor model
+
+Each `=~` statement names a factor and the tests that measure it. A factor has no natural unit, so pathmc fixes the first loading of each factor at 1 (marker identification, lavaan's default). `visual` then takes the scale of `x1`.
+
+```{python}
+spec = """
+visual  =~ x1 + x2 + x3
+textual =~ x4 + x5 + x6
+speed   =~ x7 + x8 + x9
+"""
+cfa = pathmc.model(spec, data=df[tests])
+cfa.graph()
+```
+
+The boxes are tests, the ellipses are factors, and the dashed double-headed edges are the covariances among the factors, which are free by default as in lavaan.
+
+`equations()` shows the regression that each loading becomes, and the priors used for sampling. The priors are on the sampling scale, where each factor has unit variance, and are scaled to each test's observed SD (see [Latent Variable Models](/user-guide/latent-variable-models.html)).
+
+```{python}
+cfa.equations()
+```
+
+### Fit
+
+The default formulation integrates the factors out, so the sampler only sees the model's 30 parameters.
+
+```{python}
+idata_cfa = cfa.fit(random_seed=1, progressbar=False)
+report = cfa.sem_report(random_seed=0)
+report
+```
+
+The header reports the sampler diagnostics over the reported parameters and the fit measures discussed below. The table follows lavaan's `summary()`. A leading `.` marks a residual variance or an intercept, and `Std.all` is the completely standardised estimate, computed from the model-implied SDs.
+
+### Comparison with lavaan
+
+lavaan's tutorial fits the same model by maximum likelihood [@rosseel2012lavaan]. With 301 pupils and broad default priors, the posterior means should sit close to the ML estimates.
+
+```{python}
+lavaan = pd.DataFrame({
+    "lhs": ["visual", "visual", "textual", "textual", "speed", "speed"],
+    "rhs": ["x2", "x3", "x5", "x6", "x8", "x9"],
+    "lavaan ML": [0.554, 0.729, 1.113, 0.926, 1.180, 1.082],
+})
+table = cfa.parameter_table()
+loadings = table.query("op == '=~'")[["lhs", "rhs", "mean", "sd"]]
+lavaan.merge(loadings, on=["lhs", "rhs"]).round(3)
+```
+
+Every loading is within one posterior SD of lavaan's estimate.
+
+## Where does the model fail?
+
+A factor model claims that two tests are correlated only through their factors. `residual_correlations()` checks that claim one pair of tests at a time. Each entry is the observed correlation minus the correlation the model implies, averaged over the posterior. A positive entry means two tests move together more than the model allows; a negative one, less.
+
+```{python}
+# | label: fig-resid
+# | fig-cap: "Observed minus model-implied correlations, averaged over the posterior. Red pairs are more correlated than the three-factor model allows, blue pairs less."
+def residual_heatmap(ax, resid, title):
+    values = resid.loc[tests, tests].to_numpy()
+    upper = np.triu(np.ones_like(values, dtype=bool))
+    image = ax.imshow(
+        np.ma.masked_array(values, upper), cmap="RdBu_r", vmin=-0.2, vmax=0.2
+    )
+    for i, j in zip(*np.tril_indices(len(tests), k=-1)):
+        ax.text(j, i, f"{values[i, j]:.2f}", ha="center", va="center", fontsize=7)
+    ax.set_xticks(range(len(tests)), tests)
+    ax.set_yticks(range(len(tests)), tests)
+    ax.set_title(title)
+    for spine in ax.spines.values():
+        spine.set_visible(False)
+    return image
+
+
+fig, ax = plt.subplots(figsize=(5, 4.5))
+image = residual_heatmap(ax, cfa.residual_correlations(), "Three factors")
+fig.colorbar(image, ax=ax, shrink=0.8, label="observed − implied")
+plt.show()
+```
+
+Three pairs stand out. Speeded discrimination (`x9`) correlates more strongly with visual perception (`x1`) and lozenges (`x3`) than the model allows. Cubes (`x2`) and speeded addition (`x7`) correlate less than implied, and so do lozenges (`x3`) and sentence completion (`x5`).
+
+`fit_measures()` condenses the picture. `crmr_mean` is the root mean square of the residual correlations in the figure, and the posterior predictive p-value (PPP) asks whether the observed data look like data the model would generate. For each posterior draw it replicates a dataset and compares the replicate's chi-square discrepancy with the real data's. A PPP near one half means the real data are unremarkable; a PPP near 0 means they fit worse than almost every replicate.
+
+```{python}
+fit_cfa = cfa.fit_measures(random_seed=0)
+fit_cfa
+```
+
+The PPP is 0, and `crmr_mean` matches lavaan's CRMR at its ML estimate (0.073). lavaan's chi-square test reaches the same verdict as the PPP: 85.3 on 24 degrees of freedom (p < 0.001).
+
+## Freeing a cross-loading
+
+The largest positive residuals involve `x9`. Speeded discrimination asks pupils to tell straight capital letters from curved ones, a task with a visual component, so `x9` may measure visual ability as well as speed. lavaan's largest modification index for this model points to the same loading, `visual =~ x9`. In pathmc every indicator of a factor goes in its one `=~` statement:
+
+```{python}
+spec_cross = """
+visual  =~ x1 + x2 + x3 + x9
+textual =~ x4 + x5 + x6
+speed   =~ x7 + x8 + x9
+"""
+cross = pathmc.model(spec_cross, data=df[tests])
+idata_cross = cross.fit(random_seed=1, progressbar=False)
+fit_cross = cross.fit_measures(random_seed=0)
+fit_cross
+```
+
+```{python}
+# | label: fig-resid-both
+# | fig-cap: "Residual correlations before and after freeing visual =~ x9. The x9 row clears; the x2–x7 and x3–x5 residuals remain."
+fig, axes = plt.subplots(1, 2, figsize=(10, 4.5))
+residual_heatmap(axes[0], cfa.residual_correlations(), "Three factors")
+image = residual_heatmap(axes[1], cross.residual_correlations(), "With visual =~ x9")
+fig.colorbar(image, ax=axes, shrink=0.8, label="observed − implied")
+plt.show()
+```
+
+The `x9` residuals vanish and `crmr_mean` falls. The negative residuals of `x2`–`x7` and `x3`–`x5` remain, and the PPP stays small. lavaan agrees: this model has a chi-square of 52.4 on 23 degrees of freedom, still a significant misfit.
+
+The two models can also be compared by how well they predict new pupils' scores, using leave-one-out cross-validation on the marginal likelihood (`sem_obs`):
+
+```{python}
+az.compare(
+    {"three factors": idata_cfa, "visual =~ x9": idata_cross}, var_name="sem_obs"
+)
+```
+
+The cross-loading model predicts better by roughly three standard errors of the difference. Its loading is clearly positive, and the speed loading of `x9` shrinks to make room for it:
+
+```{python}
+cross.parameter_table().query("rhs == 'x9' and op == '=~'")[
+    ["lhs", "op", "rhs", "mean", "hdi_low", "hdi_high", "std_all"]
+].round(3)
+```
+
+## Standardised factors
+
+`identification="std_lv"` fixes every factor's variance at 1 and frees every loading. The fit is the same; only the scale changes, so the factor covariances become correlations.
+
+```{python}
+std_lv = pathmc.model(spec, data=df[tests], identification="std_lv")
+std_lv.fit(random_seed=1, progressbar=False)
+std_lv.parameter_table().query("section == 'Covariances'")[
+    ["lhs", "op", "rhs", "mean", "hdi_low", "hdi_high"]
+].round(3)
+```
+
+## Factor scores
+
+`factor_scores()` returns each pupil's expected factor values given their nine scores, averaged over the posterior.
+
+```{python}
+# | label: fig-scores
+# | fig-cap: "Posterior mean factor scores of the 301 pupils."
+scores = cfa.factor_scores()
+fig, axes = plt.subplots(1, 2, figsize=(9, 4))
+axes[0].scatter(scores["visual"], scores["textual"], s=8, alpha=0.6)
+axes[0].set(xlabel="visual", ylabel="textual")
+axes[1].scatter(scores["visual"], scores["speed"], s=8, alpha=0.6)
+axes[1].set(xlabel="visual", ylabel="speed")
+plt.tight_layout()
+plt.show()
+```
+
+Scores are shrunk toward 0 and carry posterior uncertainty, so they are not a substitute for the factors in a second-stage regression. To relate a factor to other variables, put the relationship in the model, as the [Political Democracy example](sem_political_democracy.qmd) does.
+
+## Summary
+
+- `=~` writes a measurement model in lavaan's syntax. The default marginal likelihood integrates the factors out, and the posterior agrees with lavaan's ML fit.
+- `sem_report()` gives a publication-style table with diagnostics and fit measures, and exports to LaTeX and Markdown.
+- `residual_correlations()` shows which pairs of tests the model fits badly, and `fit_measures()` condenses that into the CRMR and a posterior predictive check. The three-factor CFA fails the check, as lavaan's chi-square test does.
+- The residuals point to `visual =~ x9`. Freeing it clears the `x9` residuals and improves out-of-sample prediction, but some misfit remains.

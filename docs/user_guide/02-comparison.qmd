@@ -29,7 +29,7 @@ The table below compares pathmc against five packages that Python practitioners 
 | Feature | pathmc | DoWhy | CausalPy | semopy | EconML | Bambi |
 |---------|:------:|:-----:|:--------:|:------:|:------:|:-----:|
 | **Bayesian inference** | ✅ | ❌ | ✅ | ❌ | ❌ | ✅ |
-| **Formula DSL** | ✅ `~` `~~` `:=` `X:Z` | ❌ | ❌ | ✅ lavaan-style | ❌ | ✅ R-style |
+| **Formula DSL** | ✅ `~` `~~` `=~` `:=` `X:Z` | ❌ | ❌ | ✅ lavaan-style | ❌ | ✅ R-style |
 | **Multi-equation systems** | ✅ | ❌ | ❌ | ✅ | ❌ | ❌ |
 | **Residual covariance (`~~`)** | ✅ LKJ + MvNormal | ❌ | ❌ | ✅ | ❌ | ❌ |
 | **do() operator** | ✅ `pm.do()` graph surgery | ✅ estimation-based | ❌ | ❌ | ❌ | ❌ |
@@ -43,7 +43,7 @@ The table below compares pathmc against five packages that Python practitioners 
 | **Sensitivity analysis** | ✅ `sensitivity()` | ✅ refutation tests | ❌ | ❌ | ❌ | ❌ |
 | **Heterogeneous treatment effects** | ✅ `cate()` | ❌ | ❌ | ❌ | ✅ core strength | ✅ via interactions |
 | **Quasi-experimental designs** | ✅ DiD via panel `do()` | ✅ DiD, IV | ✅ DiD, SC, RDD | ❌ | ✅ DML, IV | ❌ |
-| **Latent variables** | ✅ deterministic mediators | ❌ | ❌ | ✅ CFA/SEM | ❌ | ❌ |
+| **Latent variables** | ✅ CFA/SEM (Bayesian), deterministic mediators | ❌ | ❌ | ✅ CFA/SEM | ❌ | ❌ |
 | **Causal discovery** | ✅ `TBFPC` (experimental) | ✅ via plugins | ❌ | ❌ | ❌ | ❌ |
 | **Posterior predictive checks** | ✅ | ❌ | ✅ | ❌ | ❌ | ✅ |
 | **Standardized effects (stdyx)** | ✅ | ❌ | ❌ | ✅ | ❌ | ❌ |
@@ -79,12 +79,12 @@ pathmc's `do()` operator answers *"what would happen if I intervened?"* by simul
 
 [semopy](https://semopy.com/) is the closest methodological relative to pathmc — it implements structural equation modeling in Python with a lavaan-inspired syntax.
 If you're coming from R's lavaan, semopy will feel immediately familiar.
-It supports latent variables (CFA), full SEM, and fit indices (CFI, RMSEA, SRMR) that pathmc does not.
+Both fit CFA and full SEM. semopy estimates them by ML, DWLS and other frequentist methods and reports the classical fit indices (CFI, TLI, RMSEA and others). pathmc fits them in PyMC and reports the Bayesian counterparts: a posterior predictive p-value, SRMR and CRMR, the BRMSEA, and LOO.
 
-**Choose semopy when** you need latent variable models (factor analysis, measurement models), frequentist estimation with ML or DWLS, or classical SEM fit indices.
+**Choose semopy when** you need frequentist estimation, the classical fit indices and their cut-offs, or multi-group models.
 
-**Choose pathmc when** you want Bayesian inference (full posteriors, priors, posterior predictive checks), a `do()` operator for interventional queries, panel data with hierarchical structure, transforms with estimable parameters, or latent deterministic mediators.
-semopy gives you the full SEM toolkit with measurement models; pathmc gives you Bayesian path analysis with a causal simulation engine and PyMC-native interventions.
+**Choose pathmc when** you want Bayesian inference (full posteriors, priors, posterior predictive checks), a `do()` operator for interventional queries, including on a latent factor, panel data with hierarchical structure, transforms with estimable parameters, or latent deterministic mediators.
+semopy has the wider frequentist SEM toolkit. pathmc gives you Bayesian path analysis and linear SEM with a causal simulation engine and PyMC-native interventions.
 
 ### EconML
 
@@ -118,7 +118,8 @@ Bambi excels at rich single-equation regression; pathmc models the whole DAG and
 | You want to assess robustness to unmeasured confounding | **pathmc** or **DoWhy** |
 | You need rigorous identification beyond the backdoor criterion | **DoWhy** |
 | You have a natural experiment (DiD, RDD, synthetic control) | **CausalPy** |
-| You need latent variable SEM with fit indices | **semopy** |
+| You want a Bayesian CFA or SEM, or `do()` on a latent factor | **pathmc** (`=~`) |
+| You need a frequentist SEM with classical fit indices, or a multi-group SEM | **semopy** |
 | You have high-dimensional data and want nonparametric CATE | **EconML** |
 | You need a smooth nonlinear effect of one predictor inside a structural model | **pathmc** (`hsgp()` or `bs()`/`ns()`/`ps()`; `fourier()` for periodic effects) |
 | You do not know the DAG and want candidate structure around one outcome | **pathmc** (`TBFPC`, experimental) or [causal-learn](https://causal-learn.readthedocs.io/) |
@@ -131,7 +132,7 @@ Bambi excels at rich single-equation regression; pathmc models the whole DAG and
 
 Being clear about limitations is as important as highlighting strengths:
 
-- **No latent factor models.** pathmc supports latent *deterministic mediators* (unobserved variables fully determined by their parents), but not measurement models, factor analysis, or CFA/SEM latent factors. For those, use semopy or lavaan (R).
+- **Latent factor models are linear and single-group.** `=~` fits CFA and SEM with Gaussian indicators (Bernoulli under `formulation="conditional"`). Multi-group models and measurement invariance, equality constraints, FIML, free latent means, latent interactions, and panel or scaled measurement models are not supported yet. For those, use semopy, lavaan or blavaan (R). See [Latent Variable Models](22-latent-variable-models.qmd).
 - **Causal discovery is experimental and target-oriented.** `TBFPC` learns a CPDAG around a single outcome from a list of candidate drivers, using a linear-Gaussian Bayes-factor test for conditional independence, and `same_markov_equivalence_class()` lets you check a hand-drawn DAG against the result. It is one PC-style algorithm, not a discovery library: there is no score-based search, no FCI-style handling of latent confounders, and no time-series discovery. For a broader toolkit, see [causal-learn](https://causal-learn.readthedocs.io/) or DoWhy's discovery plugins; see [Causal Discovery](causal-discovery.qmd) for what pathmc does provide.
 - **Nonparametric effects are limited to one-dimensional smooths.** The `hsgp()`, `bs()`, `ns()`, and `ps()` [basis terms](basis-terms.qmd) each smooth a single *exogenous* predictor inside a structural equation — the input cannot be a mediator, observed or latent. `hsgp()` is a kernel approximation with a hard support boundary; the splines are a fixed B-spline or natural-spline basis, with `ps()` adding a random-walk penalty, and they extrapolate (polynomial for `bs`/`ps`, linear for `ns`) rather than stopping at a boundary. The companion `fourier()` term is a parametric periodic basis (a fixed number of harmonics at a given period) that can also take a mediator as input. All of these are cross-sectional only (not yet available in panel models), one-dimensional, and cannot be nested inside a transform or used in an equation whose outcome participates in a `~~` residual-covariance block. For high-dimensional or multi-predictor nonparametric CATE estimation, use EconML or BART-based approaches.
 - **No instrumental variables.** Identification supports the backdoor criterion and front-door criterion (`frontdoor_identifiable()`), but not IV estimation.

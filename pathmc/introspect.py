@@ -421,6 +421,9 @@ def build_graph_description(
     """Snapshot graph topology and annotations without retaining model state."""
     families = families or {}
     lag_nodes = {v for _, v in graph_info.temporal_edges}
+    # A path diagram of a measurement model draws every observed variable as
+    # a box, so the factors (ellipses) stand out.
+    measured = bool(graph_info.latent_factors)
     nodes: list[GraphNode] = []
     for name in graph_info.topological_order:
         if name in lag_nodes:
@@ -428,7 +431,7 @@ def build_graph_description(
         if name in graph_info.latent:
             style = "dashed,bold" if families.get(name) == "latent_normal" else "dashed"
             nodes.append(GraphNode(name, "ellipse", style=style))
-        elif name in graph_info.endogenous:
+        elif name in graph_info.endogenous and not measured:
             nodes.append(GraphNode(name, "ellipse"))
         else:
             nodes.append(GraphNode(name, "box"))
@@ -465,10 +468,20 @@ def build_graph_description(
                 edges.append(GraphEdge(term.variable, reg.lhs, label=edge_label))
             drawn_edges.add((term.variable, reg.lhs))
 
-    for rc in spec.residual_covs:
-        edges.append(
-            GraphEdge(rc.var1, rc.var2, label="~~", style="dashed", direction="both")
+    order = {name: i for i, name in enumerate(graph_info.topological_order)}
+    covariances = [(rc.var1, rc.var2) for rc in spec.residual_covs]
+    for block in graph_info.factor_cov_blocks:
+        members = sorted(block, key=order.__getitem__)
+        covariances.extend(
+            (a, b) for i, a in enumerate(members) for b in members[i + 1 :]
         )
+    # An explicit ``F1 ~~ F2`` restates the implicit exogenous-factor block.
+    drawn_covariances: set[frozenset[str]] = set()
+    for a, b in covariances:
+        if frozenset((a, b)) in drawn_covariances:
+            continue
+        drawn_covariances.add(frozenset((a, b)))
+        edges.append(GraphEdge(a, b, label="~~", style="dashed", direction="both"))
 
     return GraphDescription(tuple(nodes), tuple(edges))
 
@@ -504,6 +517,7 @@ def build_equations(
     spec: Spec,
     latent: set[str] | None = None,
     families: dict[str, str] | None = None,
+    graph_info: GraphInfo | None = None,
 ) -> EquationList:
     """Build human-readable equations from the parsed specification.
 
@@ -519,6 +533,11 @@ def build_equations(
         Per-variable distribution families, used to distinguish
         stochastic latent nodes (``"latent_normal"``) from
         deterministic latent nodes.
+    graph_info : GraphInfo | None
+        Graph of the expanded specification. For a measurement model it
+        adds the exogenous factors' distributions and the pairwise
+        residual covariances, and fixes the disturbance SD of a
+        unit-variance factor at 1.
 
     Returns
     -------
@@ -529,6 +548,11 @@ def build_equations(
         latent = set()
     if families is None:
         families = {}
+    unit: set[str] = set()
+    if graph_info is not None and graph_info.latent_factors:
+        from pathmc.measurement import unit_variance_factors
+
+        unit = unit_variance_factors(spec)
 
     lines: list[str] = []
     latex_lines: list[str] = []
@@ -556,12 +580,23 @@ def build_equations(
         else:
             lines.append(f"mu_{reg.lhs} = {' + '.join(terms)}")
             likelihood = _likelihood_text(reg.lhs, family)
+            if reg.lhs in unit:
+                likelihood = f"{reg.lhs} ~ Normal(mu_{reg.lhs}, 1)"
             if is_stochastic_latent:
                 likelihood += " [stochastic]"
             lines.append(likelihood)
-            latex_lines.extend(
-                _build_equation_latex(reg.lhs, latex_terms, family=family)
-            )
+            eq_latex = _build_equation_latex(reg.lhs, latex_terms, family=family)
+            if reg.lhs in unit:
+                eq_latex[-1] = eq_latex[-1].replace(
+                    rf"\sigma_{{{_latex_index(reg.lhs)}}}", "1"
+                )
+            latex_lines.extend(eq_latex)
+    if graph_info is not None and graph_info.latent_factors:
+        from pathmc.sem_introspect import measurement_lines
+
+        extra, extra_latex = measurement_lines(graph_info, unit)
+        lines.extend(extra)
+        latex_lines.extend(extra_latex)
     for dp in spec.defined_params:
         lines.append(f"{dp.name} := {dp.expression}")
         latex_lines.append(
