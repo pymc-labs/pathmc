@@ -84,6 +84,70 @@ and the observed block of $\Sigma_v$ is the LISREL formula above. pathmc uses RA
 
 The sampler builds $A$ and $S$ from the raw parameters, with every factor at unit variance (see [Priors on the sampling scale](#priors-on-the-sampling-scale)). `m.lisrel_matrices()` returns the reported-scale matrices of a fitted model as `sem_Lambda`, `sem_B`, `sem_Psi`, `sem_Theta`, `sem_nu` (intercepts) and `sem_Gamma` (covariate effects), together with the full `sem_A` and `sem_S`. A path that LISREL has no block for, such as an observed mediator, appears only in `sem_A`. The design record `docs/adr/0001-latent-measurement-models.md` in the repository explains this choice and what it costs.
 
+### A worked example
+
+This model has two factors, a path between them, a residual covariance and an observed outcome `z` that depends on a factor and on one of the indicators:
+
+```python
+spec = """
+F1 =~ y1 + y2 + y3
+F2 =~ y4 + y5 + y6
+F2 ~ F1
+z ~ F2 + y3
+y1 ~~ y4
+"""
+```
+
+pathmc stacks the factors first and then the observed variables, $v = (F_1, F_2, y_1, y_2, y_3, y_4, y_5, y_6, z)$. The rows and columns of $A$ and $S$ follow that order, and entry $A_{ij}$ is the effect of variable $j$ on variable $i$. The marker loadings of $y_1$ and $y_4$ are fixed at 1:
+
+$$
+A = \left(\begin{array}{cc|ccccccc}
+0 & 0 & 0 & 0 & 0 & 0 & 0 & 0 & 0 \\
+\beta_{21} & 0 & 0 & 0 & 0 & 0 & 0 & 0 & 0 \\
+\hline
+1 & 0 & 0 & 0 & 0 & 0 & 0 & 0 & 0 \\
+\lambda_2 & 0 & 0 & 0 & 0 & 0 & 0 & 0 & 0 \\
+\lambda_3 & 0 & 0 & 0 & 0 & 0 & 0 & 0 & 0 \\
+0 & 1 & 0 & 0 & 0 & 0 & 0 & 0 & 0 \\
+0 & \lambda_5 & 0 & 0 & 0 & 0 & 0 & 0 & 0 \\
+0 & \lambda_6 & 0 & 0 & 0 & 0 & 0 & 0 & 0 \\
+0 & \beta_{z2} & 0 & 0 & \beta_{z3} & 0 & 0 & 0 & 0
+\end{array}\right)
+\qquad
+S = \left(\begin{array}{cc|ccccccc}
+\psi_1 & 0 & 0 & 0 & 0 & 0 & 0 & 0 & 0 \\
+0 & \psi_2 & 0 & 0 & 0 & 0 & 0 & 0 & 0 \\
+\hline
+0 & 0 & \theta_1 & 0 & 0 & \theta_{14} & 0 & 0 & 0 \\
+0 & 0 & 0 & \theta_2 & 0 & 0 & 0 & 0 & 0 \\
+0 & 0 & 0 & 0 & \theta_3 & 0 & 0 & 0 & 0 \\
+0 & 0 & \theta_{14} & 0 & 0 & \theta_4 & 0 & 0 & 0 \\
+0 & 0 & 0 & 0 & 0 & 0 & \theta_5 & 0 & 0 \\
+0 & 0 & 0 & 0 & 0 & 0 & 0 & \theta_6 & 0 \\
+0 & 0 & 0 & 0 & 0 & 0 & 0 & 0 & \theta_z
+\end{array}\right)
+$$
+
+The lines split each matrix into its latent and observed blocks:
+
+- the upper-left block of $A$ is LISREL's $B$, the paths among the factors ($\beta_{21}$, `beta_F2` at `F1`);
+- the lower-left block of $A$ is $\Lambda$: the loadings (`beta_y2` at `F1`, and so on) and the effect of $F_2$ on the observed outcome $z$ ($\beta_{z2}$);
+- the upper-left block of $S$ is $\Psi$: the variance of $F_1$ and the disturbance variance of $F_2$ (`sigma_F1` and `sigma_F2`, squared);
+- the lower-right block of $S$ is $\Theta$: the residual variances (`sigma_y1` and so on, squared) and the covariance $\theta_{14}$ that `y1 ~~ y4` frees;
+- the lower-right block of $A$ holds paths between observed variables, here $\beta_{z3}$ from `z ~ y3`.
+
+LISREL has no matrix for that last block. With $\beta_{z3} = 0$, the observed block of $(I - A)^{-1}$ is the identity and the implied covariance of the observed variables is the LISREL formula. With $\beta_{z3} \neq 0$ it is not. LISREL-based software handles the path with a phantom factor, a latent copy of $y_3$ with a single indicator, so that the path becomes an entry of $B$. In RAM the path is one more entry of $A$, and $\Sigma_v = (I - A)^{-1} S (I - A)^{-\top}$ holds without change.
+
+On a fitted model, `m.lisrel_matrices()` returns these matrices per draw, with the variable names as coordinates:
+
+```python
+mats = m.lisrel_matrices()
+mats["sem_A"].mean(("chain", "draw")).to_pandas()  # A above, posterior mean
+mats["sem_Lambda"]  # its lower-left block
+```
+
+`sem_Lambda`, `sem_B`, `sem_Psi` and `sem_Theta` are the four blocks above. $\beta_{z3}$ appears only in `sem_A`.
+
 ## Residual covariances
 
 Between indicators, and between the disturbances of endogenous factors, `~~` works as in lavaan: it frees the named covariances only.
