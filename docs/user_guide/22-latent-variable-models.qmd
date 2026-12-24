@@ -148,6 +148,22 @@ mats["sem_Lambda"]  # its lower-left block
 
 `sem_Lambda`, `sem_B`, `sem_Psi` and `sem_Theta` are the four blocks above. $\beta_{z3}$ appears only in `sem_A`.
 
+### Reading the algebra as path tracing
+
+The two formulas are Wright's path-tracing rules [@wright1934method] written as matrix products. Order the variables so that every cause comes before its effects, as above. Every arrow then sits below the diagonal of $A$, so $A^m = 0$ for a model with $m$ stacked variables and the inverse is a finite sum:
+
+$$(I - A)^{-1} = I + A + A^2 + \dots + A^{m-1}.$$
+
+Entry $(i, j)$ of $A^k$ adds up, over every directed path of length $k$ from $j$ to $i$, the product of the coefficients along it. Inverting $I - A$ therefore enumerates every path between every pair of variables, and `m.total_effects()` is $(I - A)^{-1} - I$, the paths of length one or more. In the worked example, $F_1$ reaches $z$ along two paths of length two, $F_1 \to F_2 \to z$ and $F_1 \to y_3 \to z$, so the total effect of $F_1$ on $z$ is
+
+$$\left[(I - A)^{-1}\right]_{z, F_1} = \beta_{21}\,\beta_{z2} + \lambda_3\,\beta_{z3},$$
+
+both terms coming from $A^2$.
+
+The covariance $\Sigma_v = (I - A)^{-1} S (I - A)^{-\top}$ reads the same way. To find the covariance of $i$ and $j$, trace back from $i$ against the arrows, cross exactly one two-headed arrow of $S$, then trace forward along the arrows to $j$; multiply the coefficients along each such route and add the routes up. The left factor walks back from $i$, $S$ is the one crossing, and the transposed factor walks out to $j$. For example, $y_2$ and $y_6$ share no residual covariance, and their only route runs back from $y_2$ to $F_1$, across the variance $\psi_1$, and forward through $F_2$, so $\operatorname{Cov}(y_2, y_6) = \lambda_2\,\psi_1\,\beta_{21}\,\lambda_6$. The pair `y1 ~~ y4` adds a route that crosses $\theta_{14}$ directly, which is why it raises $\operatorname{Cov}(y_1, y_4)$ above what the factors explain.
+
+This is also why RAM suits pathmc: the matrix $A$ is the graph pathmc already builds from the specification, so the likelihood adds algebra over that graph, not a second representation of it.
+
 ## Residual covariances
 
 Between indicators, and between the disturbances of endogenous factors, `~~` works as in lavaan: it frees the named covariances only.
