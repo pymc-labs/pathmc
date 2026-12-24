@@ -51,6 +51,7 @@ pathmc/
   residuals.py    # Residual covariance structures (LKJ Cholesky, pluggable)
   measurement.py  # =~ expansion, factor names, identification warnings (Spec only)
   sem_spec.py     # ResolvedMeasurement: =~ decisions resolved once per model
+  sem_introspect.py # equations() and priors() lines of a measurement model
   factor_scale.py # Raw (sampled) vs reported factor-scale parameter names
   sem.py          # RAM matrices, implied moments, marginal SEM likelihood
   sem_results.py  # Parameter table, fit measures, factor scores (NumPy)

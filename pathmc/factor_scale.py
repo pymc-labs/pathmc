@@ -299,3 +299,25 @@ def raw_params(params: dict[str, Any], layout: ScaleLayout) -> dict[str, Any]:
         params.pop(name, None)
     params.update(raw)
     return params
+
+
+def sampler_scale_variables(
+    latent_factors: set[str], order: list[str], gen: Any
+) -> set[str]:
+    """Posterior variables of a measurement model that are not estimates.
+
+    These are the raw parameters behind the reported ones, the Cholesky
+    summaries PyMC adds for raw blocks, and the per-row factor values,
+    disturbances and means of the conditional formulation.
+    """
+    if not latent_factors:
+        return set()
+    hidden = set(latent_factors)
+    hidden |= getattr(gen, "_pathmc_block_joint_rvs", set())
+    hidden |= {f"mu_{v}" for v in order}
+    layout = getattr(gen, "_pathmc_scale_layout", None)
+    if layout is not None:
+        hidden |= set(layout.reported_names())
+        for block in layout.blocks:
+            hidden |= {f"{block}_raw_corr", f"{block}_raw_stds"}
+    return hidden

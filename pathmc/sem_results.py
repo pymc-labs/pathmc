@@ -31,6 +31,7 @@ comparable with the sample moments as lavaan compares them.
 
 from __future__ import annotations
 
+import functools
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 
@@ -1014,3 +1015,149 @@ def implied_moment_dataset(matrices: SEMMatrices, posterior: xr.Dataset) -> xr.D
             "variable_": names,
         },
     )
+
+
+RESIDUAL_KINDS = (
+    "'mean' for the posterior-mean residuals or 'draws' for the residuals of every draw"
+)
+SCORE_KINDS = "'eap' for posterior mean scores or 'draws' for sampled scores"
+
+
+def check_kind(kind: str, allowed: tuple[str, ...], meaning: str) -> None:
+    """Raise for a ``kind=`` argument outside *allowed*, naming each choice."""
+    if kind not in allowed:
+        raise ValueError(f"Unknown kind '{kind}'. Use {meaning}.")
+
+
+@dataclass(frozen=True)
+class SEMFit:
+    """A fitted measurement model's description with its posterior.
+
+    The NumPy queries of ``PathModel`` (parameter table, fit measures,
+    implied moments, residuals, total effects, factor scores) read the
+    reported-scale matrices built once here.
+    """
+
+    spec: Spec
+    graph_info: GraphInfo
+    families: Mapping[str, str]
+    data: nw.DataFrame
+    posterior: xr.Dataset
+
+    @classmethod
+    def from_idata(
+        cls,
+        spec: Spec,
+        graph_info: GraphInfo,
+        families: Mapping[str, str],
+        data: nw.DataFrame,
+        idata: xr.DataTree,
+    ) -> SEMFit:
+        """Read the posterior group of *idata*."""
+        from pathmc.idata import posterior
+
+        return cls(spec, graph_info, families, data, posterior(idata))
+
+    @functools.cached_property
+    def matrices(self) -> SEMMatrices:
+        """Reported-scale RAM matrices of every draw."""
+        return sem_matrices(
+            self.spec,
+            self.graph_info,
+            self.posterior,
+            self.data,
+            dict(self.families),
+        )
+
+    @functools.cached_property
+    def rows(self) -> list[_Row]:
+        """Every reported parameter, one row each."""
+        return parameter_rows(self.spec, self.graph_info, self.posterior, self.matrices)
+
+    def free_parameter_count(self) -> int:
+        """Number of free reported parameters."""
+        return free_parameter_count(self.spec, self.graph_info, self.families)
+
+    def fit_measures(
+        self,
+        *,
+        p_d: float | None = None,
+        random_seed: int | np.random.Generator | None = None,
+    ) -> FitMeasures:
+        """Posterior fit measures; see :func:`fit_measures`."""
+        return fit_measures(
+            self.spec,
+            self.graph_info,
+            self.matrices,
+            self.data,
+            families=self.families,
+            p_d=p_d,
+            random_seed=random_seed,
+        )
+
+    def implied_moments(self) -> xr.Dataset:
+        """Implied mean and covariance of the observed variables."""
+        return implied_moment_dataset(self.matrices, self.posterior)
+
+    def residual_correlations(self, kind: str) -> pd.DataFrame | xr.DataArray:
+        """Observed minus implied correlations, averaged or per draw."""
+        resid = correlation_residuals(self.matrices, self.data, self.posterior)
+        if kind == "draws":
+            return resid
+        names = [str(v) for v in resid["variable"].to_numpy()]
+        return pd.DataFrame(
+            resid.mean(("chain", "draw")).to_numpy(), index=names, columns=names
+        )
+
+    def total_effects(self) -> xr.DataArray:
+        """Total effect of every variable and covariate on every variable."""
+        return total_effects(self.matrices, self.posterior)
+
+    def factor_scores(
+        self, kind: str, random_seed: int | np.random.Generator | None
+    ) -> pd.DataFrame | xr.DataArray:
+        """Posterior mean scores, or one sampled score per draw."""
+        factors = [
+            v for v in self.matrices.variables if v in self.graph_info.latent_factors
+        ]
+        mean, cov = factor_score_moments(self.matrices, self.data, factors)
+        if kind == "eap":
+            return pd.DataFrame(mean.mean(axis=(0, 1)), columns=factors)
+        rng = np.random.default_rng(random_seed)
+        chol = np.linalg.cholesky(cov)
+        noise = rng.standard_normal(mean.shape)
+        scores = mean + noise @ np.swapaxes(chol, -1, -2)
+        return xr.DataArray(
+            scores,
+            dims=("chain", "draw", "obs", "factor"),
+            coords={
+                "chain": self.posterior.coords["chain"].to_numpy(),
+                "draw": self.posterior.coords["draw"].to_numpy(),
+                "obs": np.arange(scores.shape[2]),
+                "factor": factors,
+            },
+        )
+
+    def standardized(self) -> pd.DataFrame:
+        """``std.all`` of every labeled coefficient, as ``standardized()``."""
+        from pathmc.idata import hdi as _hdi
+
+        records = []
+        for row in self.rows:
+            if row.label is None or row.std_all is None:
+                continue
+            draws = np.asarray(row.std_all, dtype=float).reshape(-1)
+            low, high = _hdi(draws)
+            outcome, predictor = (
+                (row.rhs, row.lhs) if row.op == "=~" else (row.lhs, row.rhs)
+            )
+            records.append({
+                "name": row.label,
+                "predictor": predictor,
+                "outcome": outcome,
+                "mean": float(np.mean(draws)),
+                "sd": float(np.std(draws)),
+                "hdi_3%": float(low),
+                "hdi_97%": float(high),
+            })
+        return pd.DataFrame(records).set_index("name")

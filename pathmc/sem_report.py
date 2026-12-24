@@ -25,13 +25,18 @@ from __future__ import annotations
 
 import html
 import math
+import warnings
+from collections.abc import Set
 from dataclasses import dataclass, field
 
+import arviz as az
+import numpy as np
 import pandas as pd
+import xarray as xr
 
 from pathmc.idata import hdi_label
 from pathmc.reprs import _CSS
-from pathmc.sem_results import SECTIONS, FitMeasures
+from pathmc.sem_results import SECTIONS, FitMeasures, SEMFit, parameter_frame
 
 __all__ = ["SEMReport"]
 
@@ -349,3 +354,68 @@ _LATEX_ESCAPES = {
 def _latex(text: str) -> str:
     """Escape LaTeX's special characters."""
     return "".join(_LATEX_ESCAPES.get(ch, ch) for ch in str(text))
+
+
+def build_sem_report(
+    fit: SEMFit,
+    idata: xr.DataTree,
+    *,
+    formulation: str,
+    identification: str,
+    unit_factors: Set[str],
+    hdi_prob: float,
+    decimals: int,
+    diagnostics: bool,
+    fit_measures: bool,
+    loo: bool,
+    random_seed: int | np.random.Generator | None,
+) -> SEMReport:
+    """Assemble the header and parameter table of :meth:`PathModel.sem_report`."""
+    table = parameter_frame(fit.rows, hdi_prob=hdi_prob)
+    if identification == "marker" and unit_factors:
+        identification = f"marker; unit variance: {', '.join(sorted(unit_factors))}"
+    post = idata["posterior"]
+    header = {
+        "Observations": f"{len(fit.data)}",
+        "Free parameters": f"{fit.free_parameter_count()}",
+        "Formulation": formulation,
+        "Identification": identification,
+        "Draws": f"{post.sizes['chain']} chains x {post.sizes['draw']}",
+    }
+    free = table[~table["fixed"]]
+    if free["r_hat"].notna().any():
+        header["Max r-hat"] = f"{free['r_hat'].max():.3f}"
+    header["Min bulk ESS"] = f"{free['ess_bulk'].min():.0f}"
+    if "sample_stats" in idata and "diverging" in idata["sample_stats"]:
+        header["Divergences"] = (
+            f"{int(idata['sample_stats']['diverging'].to_numpy().sum())}"
+        )
+    measures = None
+    if fit_measures:
+        measures = fit.fit_measures(random_seed=random_seed)
+        header["Chi-square (posterior mean)"] = (
+            f"{float(np.mean(measures.chi2)):.{decimals}f} on {measures.df} df"
+        )
+        header["PPP"] = f"{measures.ppp:.{decimals}f}"
+        header["CRMR"] = f"{measures.crmr_mean:.{decimals}f}"
+        header["BRMSEA"] = f"{float(np.mean(measures.brmsea)):.{decimals}f}"
+    if (
+        loo
+        and formulation == "marginal"
+        and "log_likelihood" in idata
+        and "sem_obs" in idata["log_likelihood"]
+    ):
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            result = az.loo(idata, var_name="sem_obs")
+        header["LOO ELPD"] = (
+            f"{float(result.elpd):.{decimals}f} (SE {float(result.se):.{decimals}f})"
+        )
+    return SEMReport(
+        table=table,
+        fit=measures,
+        header=header,
+        hdi_prob=hdi_prob,
+        decimals=decimals,
+        diagnostics=diagnostics,
+    )

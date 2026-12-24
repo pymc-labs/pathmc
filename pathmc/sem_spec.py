@@ -22,21 +22,28 @@ which factors have unit variance. Data-free: no PyMC objects.
 
 from __future__ import annotations
 
+import warnings
 from collections.abc import Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
+from typing import TYPE_CHECKING
 
+from pathmc._warnings import _user_stacklevel
 from pathmc.measurement import (
     FactorAnchor,
     endogenous_factors,
     expand_measurements,
     factor_anchors,
+    identification_warnings,
     measurement_info,
     rescaled_equations,
     sign_anchors,
     unit_variance_factors,
 )
 from pathmc.parse import Spec
+
+if TYPE_CHECKING:
+    from pathmc.scaling import Scaling, ScalingFactors
 
 
 @dataclass(frozen=True)
@@ -127,3 +134,70 @@ def resolve_measurement(spec: Spec, identification: str) -> ResolvedMeasurement:
         }),
         rescaled=frozenset(rescaled_equations(expanded)),
     )
+
+
+def prepare_measurement_model(
+    spec: Spec,
+    families: dict[str, str] | None,
+    *,
+    panel: dict[str, str] | None,
+    pooling: str | dict | None,
+    scaling: Scaling | ScalingFactors | None,
+    identification: str,
+) -> tuple[ResolvedMeasurement, dict[str, str]]:
+    """Validate a measurement model and resolve its ``=~`` statements once.
+
+    Endogenous factors default to ``latent_normal``: their equation carries a
+    disturbance, as in lavaan. Identification heuristics are reported as
+    warnings because they are necessary conditions, not proofs.
+    """
+    for name, value in (("panel", panel), ("pooling", pooling), ("scaling", scaling)):
+        if value is not None:
+            raise NotImplementedError(
+                f"{name}= is not supported with measurement models (=~) yet. "
+                f"Remove {name}=, or fit the structural part without '=~'."
+            )
+    for message in identification_warnings(spec, identification):
+        warnings.warn(message, UserWarning, stacklevel=_user_stacklevel())
+    resolved = resolve_measurement(spec, identification)
+    merged = dict(families or {})
+    for factor in sorted(resolved.endogenous_factors):
+        merged.setdefault(factor, "latent_normal")
+    reject_nonlinear_factor_terms(resolved.spec)
+    return resolved, merged
+
+
+def reject_nonlinear_factor_terms(spec: Spec) -> None:
+    """Raise for a factor inside a nonlinear term or a categorical factor equation.
+
+    Interactions and transforms of a factor make its indicators nonlinear in
+    the factor, and a factor equation has no intercept to anchor a
+    categorical baseline. Neither is supported in v1.
+    """
+    from pathmc.compile import _scan_term_base_vars
+
+    factors = {m.factor for m in spec.measurements}
+    for reg in spec.regressions:
+        for term in reg.terms:
+            if reg.lhs in factors and term.categorical is not None:
+                raise NotImplementedError(
+                    f"The equation of factor '{reg.lhs}' has the categorical "
+                    f"predictor '{term.variable}', which is not supported yet. "
+                    "Encode it as numeric indicator columns."
+                )
+            if (
+                term.interaction_of is None
+                and term.transform is None
+                and (term.basis is None and term.lag_of is None)
+            ):
+                continue
+            touched = sorted(set(_scan_term_base_vars(term)) & factors)
+            if term.basis is not None and term.basis.variable in factors:
+                touched.append(term.basis.variable)
+            if touched:
+                raise NotImplementedError(
+                    f"The '{reg.lhs}' equation uses factor(s) {touched} inside "
+                    f"'{term.variable}', a nonlinear term. Latent interactions "
+                    "and transforms of factors are not supported yet; use the "
+                    "factor as a plain term."
+                )

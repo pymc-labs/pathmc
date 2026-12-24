@@ -73,7 +73,6 @@ from pathmc.introspect import (
     PriorTable,
     build_dag_viz,
     build_equations,
-    build_measurement_priors,
     build_priors,
     describe_do_graph,
 )
@@ -94,15 +93,16 @@ from pathmc.panel import (
     normalize_initial_states,
     observed_means_by_time,
 )
-from pathmc._warnings import _user_stacklevel
 from pathmc.measurement import (
     _check_identification,
-    identification_warnings,
 )
 from pathmc.parse import Spec, parse_spec
 from pathmc.sem import check_formulation, compile_marginal
-from pathmc.sem_spec import ResolvedMeasurement, resolve_measurement
-from pathmc.sem_report import SEMReport
+from pathmc.sem_spec import ResolvedMeasurement, prepare_measurement_model
+from pathmc import sem_results as sr
+from pathmc.factor_scale import sampler_scale_variables
+from pathmc.sem_introspect import build_measurement_priors
+from pathmc.sem_report import SEMReport, build_sem_report
 from pathmc.sem_results import FitMeasures
 from pathmc.refute import PlaceboRefutationResult, refute_placebo as _refute_placebo
 from pathmc.sensitivity import SensitivityResult, compute_sensitivity
@@ -1098,7 +1098,15 @@ class PathModel:
         idata = self._require_fitted("summary")
         if not self._graph_info.latent_factors:
             return az.summary(idata, round_to="none")
-        hidden = set() if raw else self._sampler_scale_variables()
+        hidden = (
+            set()
+            if raw
+            else sampler_scale_variables(
+                self._graph_info.latent_factors,
+                self._graph_info.topological_order,
+                self._gen_model,
+            )
+        )
         shown = [v for v in idata.posterior.data_vars if v not in hidden]
         # One call per variable: ArviZ stacks every variable over the union
         # of all their dims, and a conditional fit's per-row variables each
@@ -1106,27 +1114,6 @@ class PathModel:
         return pd.concat([
             az.summary(idata, var_names=[v], round_to="none") for v in shown
         ])
-
-    def _sampler_scale_variables(self) -> set[str]:
-        """Posterior variables of a measurement model that are not estimates.
-
-        These are the raw parameters behind the reported ones, the
-        Cholesky summaries PyMC adds for raw blocks, and the per-row factor
-        values, disturbances and means of the conditional formulation.
-        """
-        factors = self._graph_info.latent_factors
-        if not factors:
-            return set()
-        gen = self._gen_model
-        hidden = set(factors)
-        hidden |= getattr(gen, "_pathmc_block_joint_rvs", set())
-        hidden |= {f"mu_{v}" for v in self._graph_info.topological_order}
-        layout = getattr(gen, "_pathmc_scale_layout", None)
-        if layout is not None:
-            hidden |= set(layout.reported_names())
-            for block in layout.blocks:
-                hidden |= {f"{block}_raw_corr", f"{block}_raw_stds"}
-        return hidden
 
     def effects_summary(self) -> pd.DataFrame:
         """Return a posterior summary of labeled coefficients and defined parameters.
@@ -1200,7 +1187,7 @@ class PathModel:
         """
         idata = self._require_fitted("standardized")
         if self._graph_info.latent_factors and _has_labeled_terms(self._spec):
-            return self._standardized_from_table()
+            return self._sem_fit("standardized").standardized()
         if not _has_labeled_terms(self._spec):
             warnings.warn(
                 "No labeled coefficients in the spec. "
@@ -1221,38 +1208,8 @@ class PathModel:
             sign_anchors=self._sign_anchors,
         )
 
-    def _standardized_from_table(self) -> pd.DataFrame:
-        """``standardized()`` for a measurement model, from ``std.all`` draws."""
-        from pathmc.idata import hdi as _hdi
-
-        idata = self._require_measurement_model("standardized")
-        rows = [
-            row
-            for row in self._sem_rows(idata)
-            if row.label is not None and row.std_all is not None
-        ]
-        records = []
-        for row in rows:
-            draws = np.asarray(row.std_all, dtype=float).reshape(-1)
-            low, high = _hdi(draws)
-            outcome, predictor = (
-                (row.rhs, row.lhs) if row.op == "=~" else (row.lhs, row.rhs)
-            )
-            records.append({
-                "name": row.label,
-                "predictor": predictor,
-                "outcome": outcome,
-                "mean": float(np.mean(draws)),
-                "sd": float(np.std(draws)),
-                "hdi_3%": float(low),
-                "hdi_97%": float(high),
-            })
-        return pd.DataFrame(records).set_index("name")
-
-    def _require_measurement_model(self, method_name: str) -> xr.DataTree:
-        """Return the posterior of a fitted linear Gaussian measurement model."""
-        from pathmc.sem_results import check_linear_gaussian
-
+    def _sem_fit(self, method_name: str) -> sr.SEMFit:
+        """The fitted linear Gaussian measurement model, for its NumPy queries."""
         idata = self._require_fitted(method_name)
         if not self._graph_info.latent_factors:
             raise ValueError(
@@ -1260,29 +1217,19 @@ class PathModel:
                 "model has no factor. Use summary() or effects_summary() for a "
                 "path model."
             )
-        check_linear_gaussian(self._spec, self._graph_info, self._families, method_name)
-        return idata
+        sr.check_linear_gaussian(
+            self._spec, self._graph_info, self._families, method_name
+        )
+        return self._sem_fit_of(idata)
 
-    def _sem_matrices(self, idata: xr.DataTree) -> Any:
-        from pathmc.idata import posterior
-        from pathmc.sem_results import sem_matrices
-
+    def _sem_fit_of(self, idata: xr.DataTree) -> sr.SEMFit:
         assert self._data is not None
-        return sem_matrices(
-            self._spec,
-            self._graph_info,
-            posterior(idata),
-            self._data,
-            self._families,
+        return sr.SEMFit.from_idata(
+            self._spec, self._graph_info, self._families, self._data, idata
         )
 
     def _sem_rows(self, idata: xr.DataTree) -> list[Any]:
-        from pathmc.idata import posterior
-        from pathmc.sem_results import parameter_rows
-
-        return parameter_rows(
-            self._spec, self._graph_info, posterior(idata), self._sem_matrices(idata)
-        )
+        return self._sem_fit_of(idata).rows
 
     def parameter_table(self, hdi_prob: float = 0.94) -> pd.DataFrame:
         """Return every reported parameter of a measurement model, as lavaan does.
@@ -1323,10 +1270,8 @@ class PathModel:
         NotImplementedError
             If an equation is nonlinear or a variable is non-Gaussian.
         """
-        from pathmc.sem_results import parameter_frame
-
-        idata = self._require_measurement_model("parameter_table")
-        return parameter_frame(self._sem_rows(idata), hdi_prob=hdi_prob)
+        rows = self._sem_fit("parameter_table").rows
+        return sr.parameter_frame(rows, hdi_prob=hdi_prob)
 
     def fit_measures(
         self,
@@ -1383,19 +1328,8 @@ class PathModel:
             If an equation is nonlinear, a variable is non-Gaussian, or the
             data have missing values.
         """
-        from pathmc.sem_results import fit_measures
-
-        idata = self._require_measurement_model("fit_measures")
-        assert self._data is not None
-        return fit_measures(
-            self._spec,
-            self._graph_info,
-            self._sem_matrices(idata),
-            self._data,
-            families=self._families,
-            p_d=p_d,
-            random_seed=random_seed,
-        )
+        sem = self._sem_fit("fit_measures")
+        return sem.fit_measures(p_d=p_d, random_seed=random_seed)
 
     def implied_moments(self) -> xr.Dataset:
         """Model-implied mean and covariance of the observed variables, per draw.
@@ -1418,11 +1352,7 @@ class PathModel:
         NotImplementedError
             If an equation is nonlinear or a variable is non-Gaussian.
         """
-        from pathmc.idata import posterior
-        from pathmc.sem_results import implied_moment_dataset
-
-        idata = self._require_measurement_model("implied_moments")
-        return implied_moment_dataset(self._sem_matrices(idata), posterior(idata))
+        return self._sem_fit("implied_moments").implied_moments()
 
     def residual_correlations(
         self, kind: Literal["mean", "draws"] = "mean"
@@ -1459,25 +1389,8 @@ class PathModel:
             If an equation is nonlinear, a variable is non-Gaussian, or the
             data have missing values.
         """
-        from pathmc.idata import posterior
-        from pathmc.sem_results import correlation_residuals
-
-        if kind not in ("mean", "draws"):
-            raise ValueError(
-                f"Unknown kind '{kind}'. Use 'mean' for the posterior-mean "
-                "residuals or 'draws' for the residuals of every draw."
-            )
-        idata = self._require_measurement_model("residual_correlations")
-        assert self._data is not None
-        resid = correlation_residuals(
-            self._sem_matrices(idata), self._data, posterior(idata)
-        )
-        if kind == "draws":
-            return resid
-        names = [str(v) for v in resid["variable"].to_numpy()]
-        return pd.DataFrame(
-            resid.mean(("chain", "draw")).to_numpy(), index=names, columns=names
-        )
+        sr.check_kind(kind, ("mean", "draws"), sr.RESIDUAL_KINDS)
+        return self._sem_fit("residual_correlations").residual_correlations(kind)
 
     def total_effects(self) -> xr.DataArray:
         """Total effect of every variable on every endogenous variable and factor.
@@ -1502,11 +1415,7 @@ class PathModel:
         NotImplementedError
             If an equation is nonlinear or a variable is non-Gaussian.
         """
-        from pathmc.idata import posterior
-        from pathmc.sem_results import total_effects
-
-        idata = self._require_measurement_model("total_effects")
-        return total_effects(self._sem_matrices(idata), posterior(idata))
+        return self._sem_fit("total_effects").total_effects()
 
     def factor_scores(
         self,
@@ -1547,38 +1456,9 @@ class PathModel:
             If an equation is nonlinear, a variable is non-Gaussian, or the
             data have missing values.
         """
-        from pathmc.idata import posterior
-        from pathmc.sem_results import factor_score_moments
-
-        if kind not in ("eap", "draws"):
-            raise ValueError(
-                f"Unknown kind '{kind}'. Use 'eap' for posterior mean scores "
-                "or 'draws' for sampled scores."
-            )
-        idata = self._require_measurement_model("factor_scores")
-        assert self._data is not None
-        matrices = self._sem_matrices(idata)
-        factors = [
-            v for v in matrices.variables if v in self._graph_info.latent_factors
-        ]
-        mean, cov = factor_score_moments(matrices, self._data, factors)
-        if kind == "eap":
-            return pd.DataFrame(mean.mean(axis=(0, 1)), columns=factors)
-        rng = np.random.default_rng(random_seed)
-        chol = np.linalg.cholesky(cov)
-        noise = rng.standard_normal(mean.shape)
-        scores = mean + noise @ np.swapaxes(chol, -1, -2)
-        post = posterior(idata)
-        return xr.DataArray(
-            scores,
-            dims=("chain", "draw", "obs", "factor"),
-            coords={
-                "chain": post.coords["chain"].to_numpy(),
-                "draw": post.coords["draw"].to_numpy(),
-                "obs": np.arange(scores.shape[2]),
-                "factor": factors,
-            },
-        )
+        sr.check_kind(kind, ("eap", "draws"), sr.SCORE_KINDS)
+        sem = self._sem_fit("factor_scores")
+        return sem.factor_scores(kind, random_seed)
 
     def sem_report(
         self,
@@ -1635,61 +1515,20 @@ class PathModel:
             If an equation is nonlinear, a variable is non-Gaussian, or (with
             ``fit=True``) the data have missing values.
         """
-        from pathmc.sem_report import SEMReport
-        from pathmc.sem_results import free_parameter_count, parameter_frame
-
-        idata = self._require_measurement_model("sem_report")
-        assert self._data is not None
+        sem = self._sem_fit("sem_report")
         assert self._measurement is not None
-        table = parameter_frame(self._sem_rows(idata), hdi_prob=hdi_prob)
-        identification = self._measurement.identification
-        unit = self._measurement.unit_factors
-        if identification == "marker" and unit:
-            identification = f"marker; unit variance: {', '.join(sorted(unit))}"
-        post = idata["posterior"]
-        header = {
-            "Observations": f"{len(self._data)}",
-            "Free parameters": f"{free_parameter_count(self._spec, self._graph_info, self._families)}",
-            "Formulation": f"{self._formulation}",
-            "Identification": identification,
-            "Draws": f"{post.sizes['chain']} chains x {post.sizes['draw']}",
-        }
-        free = table[~table["fixed"]]
-        if free["r_hat"].notna().any():
-            header["Max r-hat"] = f"{free['r_hat'].max():.3f}"
-        header["Min bulk ESS"] = f"{free['ess_bulk'].min():.0f}"
-        if "sample_stats" in idata and "diverging" in idata["sample_stats"]:
-            header["Divergences"] = (
-                f"{int(idata['sample_stats']['diverging'].to_numpy().sum())}"
-            )
-        measures = None
-        if fit:
-            measures = self.fit_measures(random_seed=random_seed)
-            header["Chi-square (posterior mean)"] = (
-                f"{float(np.mean(measures.chi2)):.{decimals}f} on {measures.df} df"
-            )
-            header["PPP"] = f"{measures.ppp:.{decimals}f}"
-            header["CRMR"] = f"{measures.crmr_mean:.{decimals}f}"
-            header["BRMSEA"] = f"{float(np.mean(measures.brmsea)):.{decimals}f}"
-        if (
-            loo
-            and self._formulation == "marginal"
-            and "log_likelihood" in idata
-            and "sem_obs" in idata["log_likelihood"]
-        ):
-            with warnings.catch_warnings():
-                warnings.simplefilter("ignore")
-                result = az.loo(idata, var_name="sem_obs")
-            header["LOO ELPD"] = (
-                f"{float(result.elpd):.{decimals}f} (SE {float(result.se):.{decimals}f})"
-            )
-        return SEMReport(
-            table=table,
-            fit=measures,
-            header=header,
+        return build_sem_report(
+            sem,
+            self._require_fitted("sem_report"),
+            formulation=str(self._formulation),
+            identification=self._measurement.identification,
+            unit_factors=self._measurement.unit_factors,
             hdi_prob=hdi_prob,
             decimals=decimals,
             diagnostics=diagnostics,
+            fit_measures=fit,
+            loo=loo,
+            random_seed=random_seed,
         )
 
     def effect(self, path: str) -> EffectResult:
@@ -3961,71 +3800,6 @@ def _reject_within_block_directed_edges(spec: Spec, *, caller: str) -> None:
     )
 
 
-def _prepare_measurement_model(
-    spec: Spec,
-    families: dict[str, str] | None,
-    *,
-    panel: dict[str, str] | None,
-    pooling: str | dict | None,
-    scaling: Scaling | ScalingFactors | None,
-    identification: str,
-) -> tuple[ResolvedMeasurement, dict[str, str]]:
-    """Validate a measurement model and resolve its ``=~`` statements once.
-
-    Endogenous factors default to ``latent_normal``: their equation carries a
-    disturbance, as in lavaan. Identification heuristics are reported as
-    warnings because they are necessary conditions, not proofs.
-    """
-    for name, value in (("panel", panel), ("pooling", pooling), ("scaling", scaling)):
-        if value is not None:
-            raise NotImplementedError(
-                f"{name}= is not supported with measurement models (=~) yet. "
-                f"Remove {name}=, or fit the structural part without '=~'."
-            )
-    for message in identification_warnings(spec, identification):
-        warnings.warn(message, UserWarning, stacklevel=_user_stacklevel())
-    resolved = resolve_measurement(spec, identification)
-    merged = dict(families or {})
-    for factor in sorted(resolved.endogenous_factors):
-        merged.setdefault(factor, "latent_normal")
-    _reject_nonlinear_factor_terms(resolved.spec)
-    return resolved, merged
-
-
-def _reject_nonlinear_factor_terms(spec: Spec) -> None:
-    """Raise for a factor inside a nonlinear term or a categorical factor equation.
-
-    Interactions and transforms of a factor make its indicators nonlinear in
-    the factor, and a factor equation has no intercept to anchor a
-    categorical baseline. Neither is supported in v1.
-    """
-    factors = {m.factor for m in spec.measurements}
-    for reg in spec.regressions:
-        for term in reg.terms:
-            if reg.lhs in factors and term.categorical is not None:
-                raise NotImplementedError(
-                    f"The equation of factor '{reg.lhs}' has the categorical "
-                    f"predictor '{term.variable}', which is not supported yet. "
-                    "Encode it as numeric indicator columns."
-                )
-            if (
-                term.interaction_of is None
-                and term.transform is None
-                and (term.basis is None and term.lag_of is None)
-            ):
-                continue
-            touched = sorted(set(_scan_term_base_vars(term)) & factors)
-            if term.basis is not None and term.basis.variable in factors:
-                touched.append(term.basis.variable)
-            if touched:
-                raise NotImplementedError(
-                    f"The '{reg.lhs}' equation uses factor(s) {touched} inside "
-                    f"'{term.variable}', a nonlinear term. Latent interactions "
-                    "and transforms of factors are not supported yet; use the "
-                    "factor as a plain term."
-                )
-
-
 def model(
     spec_string: str,
     data: IntoFrame | None = None,
@@ -4191,7 +3965,7 @@ def model(
     measurement: ResolvedMeasurement | None = None
     if spec.measurements:
         formulation = formulation or "marginal"
-        measurement, families = _prepare_measurement_model(
+        measurement, families = prepare_measurement_model(
             spec,
             families,
             panel=panel,
@@ -4600,7 +4374,7 @@ def simulate(
     spec = parse_spec(spec_string)
     _check_identification(identification)
     if spec.measurements:
-        measurement, families = _prepare_measurement_model(
+        measurement, families = prepare_measurement_model(
             spec,
             families,
             panel=panel,
@@ -5026,7 +4800,7 @@ def simulate_params_template(
     spec = parse_spec(spec_string)
     _check_identification(identification)
     if spec.measurements:
-        measurement, families = _prepare_measurement_model(
+        measurement, families = prepare_measurement_model(
             spec,
             families,
             panel=panel,
