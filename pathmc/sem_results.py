@@ -34,6 +34,7 @@ from __future__ import annotations
 import functools
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from typing import Any
 
 import arviz as az
 import narwhals.stable.v1 as nw
@@ -1137,6 +1138,58 @@ class SEMFit:
                 "factor": factors,
             },
         )
+
+    def lisrel_matrices(self) -> xr.Dataset:
+        """Reported-scale LISREL blocks of the RAM matrices, per draw.
+
+        ``sem_A`` and ``sem_S`` are the full RAM matrices over
+        :attr:`SEMMatrices.variables`; the LISREL names are their blocks
+        between the latent and the observed variables.
+        """
+        mats = self.matrices
+        latent = [v for v in mats.variables if v not in mats.observed]
+        observed = list(mats.observed)
+        lat = np.asarray([mats.index(v) for v in latent], dtype=int)
+        obs = np.asarray([mats.index(v) for v in observed], dtype=int)
+        chain_draw = ("chain", "draw")
+        coords: dict[str, Any] = {
+            "chain": self.posterior.coords["chain"].to_numpy(),
+            "draw": self.posterior.coords["draw"].to_numpy(),
+            "sem_variable": list(mats.variables),
+            "sem_variable_": list(mats.variables),
+            "sem_latent": latent,
+            "sem_latent_": latent,
+            "sem_observed": observed,
+            "sem_observed_": observed,
+        }
+        data = {
+            "sem_A": ((*chain_draw, "sem_variable", "sem_variable_"), mats.A),
+            "sem_S": ((*chain_draw, "sem_variable", "sem_variable_"), mats.S),
+            "sem_Lambda": (
+                (*chain_draw, "sem_observed", "sem_latent"),
+                mats.A[..., obs[:, None], lat[None, :]],
+            ),
+            "sem_B": (
+                (*chain_draw, "sem_latent", "sem_latent_"),
+                mats.A[..., lat[:, None], lat[None, :]],
+            ),
+            "sem_Psi": (
+                (*chain_draw, "sem_latent", "sem_latent_"),
+                mats.S[..., lat[:, None], lat[None, :]],
+            ),
+            "sem_Theta": (
+                (*chain_draw, "sem_observed", "sem_observed_"),
+                mats.S[..., obs[:, None], obs[None, :]],
+            ),
+            "sem_nu": ((*chain_draw, "sem_observed"), mats.intercepts[..., obs]),
+        }
+        if mats.covariates:
+            coords["sem_covariate"] = list(mats.covariates)
+            data["sem_Gamma"] = (
+                (*chain_draw, "sem_variable", "sem_covariate"),
+                mats.gamma,
+            )
+        return xr.Dataset(data, coords=coords)
 
     def standardized(self) -> pd.DataFrame:
         """``std.all`` of every labeled coefficient, as ``standardized()``."""

@@ -22,6 +22,8 @@ lavaan and blavaan set the conventions users will compare against. Two implement
 
 `formulation="marginal"` (the default) integrates the factors out. Every endogenous variable and every exogenous factor is stacked in the reticular action model (RAM), which gives `mu(x) = (I - A)^-1 (c + Gamma x)` and `Sigma = (I - A)^-1 S (I - A)^-T`. Observed covariates are held fixed, as lavaan's `fixed.x`. The result is one multivariate normal per row. This is the estimator lavaan and blavaan use, and it samples a few dozen parameters instead of one factor score per row.
 
+The hand-built references write the implied covariance in LISREL form, `Sigma_y = Lambda (I - B)^-1 Psi (I - B)^-T Lambda^T + Theta`, with a separate matrix for each kind of parameter. RAM (McArdle and McDonald, 1984) is the same algebra over one stacked vector. Ordering `v` as factors then indicators, `A = [[B, 0], [Lambda, 0]]` and `S = diag(Psi, Theta)`, so `(I - A)^-1 = [[(I - B)^-1, 0], [Lambda (I - B)^-1, I]]`, and the indicator block of `(I - A)^-1 S (I - A)^-T` is the LISREL formula. pathmc uses RAM because the rewrite in decision 1 turns every equation into edges, and in RAM every edge is one entry of `A` or `S`, whatever kinds of variable it joins. In LISREL, an observed outcome of a factor, an observed mediator, a MIMIC covariate or a second-order factor each need their own matrix or a different partition of the variables, so each would be a special case in the compiler. The cost is a larger solve: `I - A` is square in the factors plus the observed endogenous variables, where LISREL inverts only `I - B` over the factors. For the models in the examples this is a matrix of at most a few dozen rows per draw. `PathModel.lisrel_matrices()` cuts the reported-scale `A` and `S` back into `Lambda`, `B`, `Psi`, `Theta`, the intercepts and `Gamma`, so results can be read in the textbook form; paths LISREL has no block for stay in the full `A`.
+
 `formulation="conditional"` samples every row's factor scores. It supports what the RAM algebra cannot: missing values, non-Gaussian indicators and nonlinear terms.
 
 Both formulations create the same named parameters. The conditional model is always the generative model behind `do()`, `predictions()`, `sample_prior_predictive()` and `simulate()`. A marginal posterior therefore answers every interventional query without a second code path.
@@ -44,13 +46,29 @@ Covarying exogenous factors form an implicit block, as in lavaan's `auto.cov.lv.
 
 ### 5. Outputs are computed from reported parameters in NumPy
 
-`parameter_table()`, `sem_report()`, `fit_measures()`, `implied_moments()`, `total_effects()` and `factor_scores()` rebuild the reported-scale RAM matrices for each draw. They give the same answer for either formulation and are checked against lavaan's published ML output, using the ML optimum as a one-draw posterior. Fit measures are per draw: lavaan's ML chi-square, the posterior predictive p-value, SRMR, CRMR and the BRMSEA of Hoofs et al. (2018). Per-draw residual measures grow with parameter uncertainty, so SRMR and CRMR are also reported at the posterior-mean residuals, which equal lavaan's values at the ML point. The report shows the posterior-mean CRMR, which leaves out the variances. std.all uses model-implied SDs throughout.
+`parameter_table()`, `sem_report()`, `fit_measures()`, `implied_moments()`, `total_effects()`, `factor_scores()` and `lisrel_matrices()` rebuild the reported-scale RAM matrices for each draw. They give the same answer for either formulation and are checked against lavaan's published ML output, using the ML optimum as a one-draw posterior. Fit measures are per draw: lavaan's ML chi-square, the posterior predictive p-value, SRMR, CRMR and the BRMSEA of Hoofs et al. (2018). Per-draw residual measures grow with parameter uncertainty, so SRMR and CRMR are also reported at the posterior-mean residuals, which equal lavaan's values at the ML point. The report shows the posterior-mean CRMR, which leaves out the variances. std.all uses model-implied SDs throughout.
+
+### 6. One resolved description of the measurement model
+
+The rewrite, the two likelihoods, the generative model, the reported-scale outputs and `effect()` each need the same decisions: which loading sets each factor's scale, which factors have unit variance, which coefficients are sampled raw, which coefficient a term reads, which parameters are free and which variables share a residual distribution. When each part derived these from the spec on its own, they disagreed in ways only tests across parts could find. A labeled first loading under `std_lv` was free in one place and fixed in another, `effect()` could not find the sign-anchor loading, and the free-parameter count missed a stochastic latent's disturbance.
+
+`model()` therefore resolves the measurement model once (`sem_spec.ResolvedMeasurement`) and every part reads that object. Four helpers make the remaining shared decisions in one place each:
+
+- `effects.coefficient_source()` says whether a term's coefficient is fixed, a column of `beta_{lhs}` or the dedicated anchor `lambda_marker_{factor}`;
+- `sem_results.free_parameters()` lists the free parameters for the fit measures and the report, and equals the free rows of `parameter_table()`;
+- `GraphInfo.joint_residual_groups` names the variables drawn jointly, for the likelihoods and the predictive models;
+- `sem_results.SEMFit` builds the reported-scale matrices once per query, for every NumPy output.
+
+`PathModel` keeps the public SEM methods and their docstrings; their bodies call these modules.
 
 ## Consequences
 
 - Users write lavaan models nearly verbatim and get Bayesian fits that can be checked against lavaan.
 - Interventional queries on factors (`do(set={"ind60": 1})`, `ate("dem65", "ind60")`) work under either formulation.
 - Raw-scale priors are less direct to set than priors on marker-scale loadings, which are ratios of raw parameters.
+- The compiled PyMC model is harder to read than a hand-built one. It holds `*_raw` parameters and Deterministics, not `Lambda` and `B`, and passes through the rewrite, the graph, the resolved description and the raw-to-reported scale layer. `lisrel_matrices()` and `parameter_table()` give the reported-scale view; reading `m.pymc_model` needs the conventions in this record.
+- The raw parameters have two mirror-image modes by design, so their traces and r-hat look unconverged even when the fit is sound. `summary()` hides them by default; convergence is read on the reported parameters.
+- A model the formula language does not express cannot be fitted through `model()`, even where a hand-built PyMC model could fit it: an informative prior on a fixed covariance, a hierarchical `B`, a discrete-choice outcome under the marginal likelihood. Each unsupported form raises; there is no supported way to edit the compiled model and keep the outputs consistent.
 - Variance statements that restate a free variance (`y1 ~~ y1`, `F ~~ F` on a factor scaled by a fixed loading) are dropped, as lavaan treats them; `F ~~ F` on a unit-variance factor raises.
 - Not supported in v1: a non-zero fixed loading under `identification="std_lv"` (the fixed loading pins the factor's sign, so the unit-variance reflection cannot apply and a wrong-sign local mode traps chains), fixed or labeled covariances, `~~` between a measurement-model variable and an observed path variable, `~~` on a unit-variance disturbance, panel models, `scaling=`, latent interactions, `falsify()`, `refute_placebo()`, `sensitivity()` and `counterfactual()`. Each raises an error that names an alternative.
 
@@ -66,6 +84,7 @@ These are designed for but not built:
 
 ## References
 
+- McArdle, J. J. and McDonald, R. P. (1984). Some algebraic properties of the reticular action model for moment structures. *British Journal of Mathematical and Statistical Psychology* 37, 234–251.
 - Erosheva, E. A. and Curtis, S. M. (2017). Dealing with reflection invariance in Bayesian factor analysis. *Psychometrika* 82, 295–307.
 - Hoofs, H., van de Schoot, R., Jansen, N. W. H. and Kant, I. (2018). Evaluating model fit in Bayesian confirmatory factor analysis with large samples: Simulation study introducing the BRMSEA. *Educational and Psychological Measurement* 78, 537–568.
 - Rosseel, Y. (2012). lavaan: An R package for structural equation modeling. *Journal of Statistical Software* 48(2), 1–36.

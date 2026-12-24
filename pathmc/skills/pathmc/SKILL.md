@@ -122,6 +122,7 @@ The DSL is lavaan-inspired:
 | Factor scores                                     | `m.factor_scores(kind="eap")`                          |
 | Total effects through every path                  | `m.total_effects()`                                    |
 | Model-implied mean and covariance                 | `m.implied_moments()`                                  |
+| Λ, B, Ψ, Θ matrices per draw (LISREL and RAM form) | `m.lisrel_matrices(add_to_posterior=True)`             |
 | Compare SEMs by LOO                               | `az.compare({...}, var_name="sem_obs")`                |
 
 ## Gotchas

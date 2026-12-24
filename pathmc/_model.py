@@ -1417,6 +1417,59 @@ class PathModel:
         """
         return self._sem_fit("total_effects").total_effects()
 
+    def lisrel_matrices(self, *, add_to_posterior: bool = False) -> xr.Dataset:
+        """Reported-scale model matrices per draw, in LISREL and RAM form.
+
+        The LISREL blocks are the textbook matrices of a measurement model,
+        so ``sem_Lambda (I - sem_B)^-1 sem_Psi (I - sem_B)^-T sem_Lambda^T +
+        sem_Theta`` is the implied covariance of the observed variables when
+        the model has no covariates and no path between observed variables.
+        Paths that LISREL has no block for, such as an observed mediator,
+        are in the full RAM matrices ``sem_A`` and ``sem_S``. Values are on
+        the reported scale (a marker loading is 1), whichever formulation
+        was fitted.
+
+        Parameters
+        ----------
+        add_to_posterior : bool, default False
+            Also store the matrices in the posterior group, where they behave
+            like Deterministics: ``az.summary()``, trace plots and saved
+            results include them. Calling it again replaces them.
+
+        Returns
+        -------
+        xr.Dataset
+            ``sem_Lambda`` (observed by latent) loadings and other effects of
+            latent variables on observed ones; ``sem_B`` (latent by latent)
+            paths among latent variables; ``sem_Psi`` (latent by latent)
+            factor (co)variances and disturbance variances; ``sem_Theta``
+            (observed by observed) residual (co)variances; ``sem_nu``
+            intercepts of the observed variables; ``sem_Gamma`` (variable by
+            covariate) effects of exogenous covariates, when there are any;
+            ``sem_A`` and ``sem_S`` the full RAM matrices. Every variable has
+            leading ``(chain, draw)`` dims; entry ``[i, j]`` of ``sem_A``,
+            ``sem_B`` and ``sem_Lambda`` is the effect of ``j`` on ``i``.
+
+        Raises
+        ------
+        RuntimeError
+            If the model was not fitted.
+        ValueError
+            If the model has no ``=~`` statement.
+        NotImplementedError
+            If an equation is nonlinear or a variable is non-Gaussian.
+        """
+        matrices = self._sem_fit("lisrel_matrices").lisrel_matrices()
+        if add_to_posterior:
+            idata = self._require_fitted("lisrel_matrices")
+            post = idata["posterior"].to_dataset()
+            idata["posterior"] = xr.DataTree(
+                post.drop_vars(list(matrices.data_vars), errors="ignore").merge(
+                    matrices
+                )
+            )
+        return matrices
+
     def factor_scores(
         self,
         kind: Literal["eap", "draws"] = "eap",

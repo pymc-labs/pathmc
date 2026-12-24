@@ -66,6 +66,24 @@ The conditional model samples many more parameters (one per row and factor) and 
 
 Both formulations name their parameters identically. The conditional model is always the one behind `do()`, `predictions()`, `sample_prior_predictive()` and `simulate()`, so a marginal fit answers every interventional query.
 
+### How the marginal likelihood is built
+
+Textbooks write the covariance a measurement model implies in LISREL form. With loadings $\Lambda$, paths among the factors $B$, factor (co)variances and disturbances $\Psi$ and indicator residual (co)variances $\Theta$:
+
+$$\Sigma_y = \Lambda (I - B)^{-1} \Psi (I - B)^{-\top} \Lambda^\top + \Theta.$$
+
+pathmc computes the same matrix in the reticular action model (RAM) form [@mcardle1984ram]. It stacks the factors and the observed endogenous variables into one vector $v$. Every one-headed arrow of the path diagram is an entry of one matrix $A$, and every two-headed arrow an entry of one matrix $S$:
+
+$$v = c + A v + \Gamma x + e, \quad \operatorname{Cov}(e) = S, \quad \Sigma_v = (I - A)^{-1} S (I - A)^{-\top}.$$
+
+The observed rows of $\Sigma_v$ are $\Sigma_y$. For a model whose arrows run only from factors to factors and from factors to indicators, ordering $v$ as factors then indicators gives
+
+$$A = \begin{pmatrix} B & 0 \\ \Lambda & 0 \end{pmatrix}, \quad S = \begin{pmatrix} \Psi & 0 \\ 0 & \Theta \end{pmatrix}, \quad (I - A)^{-1} = \begin{pmatrix} (I - B)^{-1} & 0 \\ \Lambda (I - B)^{-1} & I \end{pmatrix},$$
+
+and the observed block of $\Sigma_v$ is the LISREL formula above. pathmc uses RAM because every equation in a specification becomes entries of $A$ with no special case. An observed outcome of a factor (`x3 ~ F`), an observed mediator (`z ~ y1`), a factor regressed on a covariate (MIMIC) or a second-order factor would each need a different arrangement of LISREL matrices. The mean is $\mu(x) = (I - A)^{-1} (c + \Gamma x)$, with exogenous covariates $x$ held at their observed values, as lavaan's `fixed.x` does.
+
+The sampler builds $A$ and $S$ from the raw parameters, with every factor at unit variance (see [Priors on the sampling scale](#priors-on-the-sampling-scale)). `m.lisrel_matrices()` returns the reported-scale matrices of a fitted model as `sem_Lambda`, `sem_B`, `sem_Psi`, `sem_Theta`, `sem_nu` (intercepts) and `sem_Gamma` (covariate effects), together with the full `sem_A` and `sem_S`. A path that LISREL has no block for, such as an observed mediator, appears only in `sem_A`. The design record `docs/adr/0001-latent-measurement-models.md` in the repository explains this choice and what it costs.
+
 ## Residual covariances
 
 Between indicators, and between the disturbances of endogenous factors, `~~` works as in lavaan: it frees the named covariances only.
@@ -171,11 +189,12 @@ The BRMSEA includes parameter uncertainty too, so it runs larger than lavaan's R
 
 To compare models, use LOO on the marginal likelihood. `fit()` returns the posterior, so `az.compare({"a": m1.fit(), "b": m2.fit()}, var_name="sem_obs")` ranks two models fitted to the same data. LOO is reported only for the marginal formulation. The conditional formulation's pointwise likelihood conditions on sampled factor scores, so it scores reconstruction of the data rather than prediction of new rows.
 
-### Factor scores, implied moments and total effects
+### Factor scores, implied moments, total effects and model matrices
 
 - `m.factor_scores()` returns each row's expected factor values given its data (the regression method, averaged over the posterior). `m.factor_scores("draws")` returns one sampled score per draw.
 - `m.implied_moments()` returns the per-draw mean and covariance of the observed variables.
-- `m.total_effects()` returns, per draw, the sum over every directed path from each variable to each other variable, `(I - B)^-1 - I`.
+- `m.total_effects()` returns, per draw, the sum over every directed path from each variable to each other variable, $(I - A)^{-1} - I$, where $A$ holds every loading and path (see [How the marginal likelihood is built](#how-the-marginal-likelihood-is-built)).
+- `m.lisrel_matrices()` returns, per draw, the reported-scale $\Lambda$, $B$, $\Psi$, $\Theta$, intercepts and covariate effects, and the full RAM matrices. `m.lisrel_matrices(add_to_posterior=True)` also stores them in the posterior of the results `fit()` returned, so `az.summary(idata, var_names=["sem_Lambda"])` and trace plots read them like any other parameter.
 
 ### Interventions
 

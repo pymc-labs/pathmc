@@ -495,6 +495,7 @@ PUBLIC_METHOD_CONTRACTS = {
         "factor_scores": "unscaled",
         "residual_correlations": "unscaled",
         "sem_report": "unscaled",
+        "lisrel_matrices": "unscaled",
     }.items()
 }
 
