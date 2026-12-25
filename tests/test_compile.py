@@ -81,3 +81,12 @@ class TestSimpleCompilation:
     def test_no_intercept_compiles(self, simple_data):
         model = pathmc.model(NO_INTERCEPT_SPEC, data=simple_data)
         assert isinstance(model.pymc_model, pm.Model)
+
+    def test_parenthesized_fixed_coefficient_is_not_estimated(self, simple_data):
+        """``(1)*X1`` is the model ``1*X1``, not a free slope on X1 (issue #735)."""
+        grouped = pathmc.model("Y ~ (1)*X1 + X2", data=simple_data)
+        plain = pathmc.model("Y ~ 1*X1 + X2", data=simple_data)
+        predictors = list(grouped.pymc_model.coords["Y_predictors"])
+        assert predictors == ["Intercept", "X2"]
+        assert predictors == list(plain.pymc_model.coords["Y_predictors"])
+        assert str(grouped.equations()) == str(plain.equations())
