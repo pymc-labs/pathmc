@@ -918,13 +918,24 @@ def _numeric_coefficient(token: str) -> float | None:
 
     One pair of grouping parentheses is allowed, so ``(-0.2)`` is the same
     number as ``-0.2``. Nothing is evaluated: ``(1+2)`` is not a number.
+
+    ``float()`` also accepts ``nan``, ``inf`` and overflowing literals such as
+    ``1e999``. These raise, because the model would compile with non-finite means.
     """
+    number = token
     if token.startswith("(") and token.endswith(")"):
-        token = token[1:-1]
+        number = token[1:-1]
     try:
-        return float(token)
+        value = float(number)
     except ValueError:
         return None
+    if not math.isfinite(value):
+        raise ParseError(
+            f"Fixed coefficient '{token}' must be a finite number, got {value}. "
+            "Use a finite value (e.g. '0.5*x'), or a label such as 'a*x' to "
+            "estimate the coefficient."
+        )
+    return value
 
 
 def _parse_term(raw: str) -> Term:

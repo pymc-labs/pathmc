@@ -75,6 +75,22 @@ class TestOperatorPrecedence:
         with pytest.raises(ParseError):
             parse_spec("y ~ (1+2)*X")
 
+    @pytest.mark.parametrize(
+        "number", ["nan", "inf", "-inf", "Infinity", "1e999", "-1e999"]
+    )
+    @pytest.mark.parametrize("form", ["{}", "({})", "( {} )"])
+    @pytest.mark.parametrize("term", ["X", "X:Z", "(X |> adstock(decay=theta))"])
+    def test_non_finite_coefficient_raises(self, number, form, term):
+        """``float()`` accepts these, but the model would have non-finite means."""
+        with pytest.raises(ParseError, match="must be a finite number"):
+            parse_spec(f"y ~ {form.format(number)}*{term} + c")
+
+    @pytest.mark.parametrize("token", ["info", "(info)", "nano", "infinite"])
+    def test_label_that_starts_like_a_non_finite_number(self, token):
+        term = parse_spec(f"y ~ {token}*X").regressions[0].terms[0]
+        assert term.fixed_value is None
+        assert term.label == token
+
     def test_label_applies_only_to_its_own_term(self):
         """'a*b + c*d' is two independently-labeled terms, not
         label 'a' distributing over 'b + c*d'."""
