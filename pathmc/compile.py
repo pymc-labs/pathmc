@@ -1070,11 +1070,20 @@ def compile_to_pymc(
                 mu_est = mu_est + ri
 
             if slope_vars and panel_info is not None and unit_idx is not None:
-                rs = _compile_random_slopes(
-                    reg, slope_vars, data_vars, unit_idx, priors
+                slope_resolvers = [resolver_gen]
+                if observed_block_parents:
+                    slope_resolvers.append(resolver_est)
+                slope_terms = _compile_random_slopes(
+                    reg,
+                    slope_vars,
+                    mu_specs[var],
+                    slope_resolvers,
+                    data_vars,
+                    unit_idx,
+                    priors,
                 )
-                mu_gen = mu_gen + rs
-                mu_est = mu_est + rs
+                mu_gen = mu_gen + slope_terms[0]
+                mu_est = mu_est + slope_terms[-1]
 
             if pooled_by_lhs.get(var):
                 assert unit_idx is not None, "by_var pooling requires a unit index"
@@ -1834,19 +1843,52 @@ def _compile_random_intercept(
     return alpha[unit_idx]
 
 
+def _random_slope_slot(mu_spec: MuSpec, svar: str) -> PredictorSlot | None:
+    """Return the predictor slot that a random slope on *svar* multiplies.
+
+    The unit slope must act on the same value as the shared coefficient.
+    For ``adstock(X)`` that is the stock and for ``logistic_saturation(X)``
+    the saturated value, never the raw column. A plain ``X`` term in the
+    same equation keeps the raw-column reading. ``None`` means no plain or
+    transformed term reads *svar*, and callers keep the raw-column lookup.
+    """
+    plain = [s for s in mu_spec.slots if s.kind == "plain" and s.name == svar]
+    if plain:
+        return plain[0]
+    transformed = [s for s in mu_spec.slots if s.kind == "transform" and s.name == svar]
+    if len(transformed) > 1:
+        terms = ", ".join(
+            _transform_map_key(s.transform) for s in transformed if s.transform
+        )
+        raise ValueError(
+            f"Random slope '{svar}' in the '{mu_spec.lhs}' equation matches "
+            f"several transformed terms ({terms}), so pathmc cannot tell which "
+            f"one the unit slope multiplies. Keep a single transform of "
+            f"'{svar}' in this equation, or add a plain '{svar}' term for the "
+            f"slope to act on."
+        )
+    return transformed[0] if transformed else None
+
+
 def _compile_random_slopes(
     reg: Regression,
     slope_vars: list[str],
+    mu_spec: MuSpec,
+    resolvers: list[Callable[[PredictorSlot], Any]],
     data_vars: dict[str, Any],
     unit_idx: np.ndarray,
     priors: dict[str, Any],
-) -> Any:
+) -> list[Any]:
     """Emit hierarchical random slopes for specified predictors.
 
-    Uses the symbolic ``pm.Data`` variables so that ``pm.do()``
-    interventions propagate through the random slope terms.
+    Each slope multiplies its term's value from the same resolver that
+    ``build_mu`` uses, so a slope on a transformed term sees the
+    transformed value. Returns one contribution per resolver: the slope
+    RVs are created once and shared between the generative and estimation
+    means. Plain columns resolve to the symbolic ``pm.Data`` variables, so
+    ``pm.do()`` interventions propagate through the random slope terms.
     """
-    contribution = 0
+    contributions: list[Any] = [0 for _ in resolvers]
     term_variables = {t.variable for t in reg.terms}
     for svar in slope_vars:
         if svar not in term_variables:
@@ -1862,9 +1904,11 @@ def _compile_random_slopes(
             mu_name=mu_name,
             sigma_name=sigma_name,
         )
-        x_symbolic = data_vars[svar]
-        contribution = contribution + slope[unit_idx] * x_symbolic
-    return contribution
+        slot = _random_slope_slot(mu_spec, svar)
+        for i, resolver in enumerate(resolvers):
+            x = data_vars[svar] if slot is None else resolver(slot)
+            contributions[i] = contributions[i] + slope[unit_idx] * x
+    return contributions
 
 
 # ---------------------------------------------------------------------------
@@ -3751,7 +3795,16 @@ def _compile_scan_panel(
                 for svar in slope_vars:
                     skey = f"slope_{var}_{svar}"
                     if skey in ns_map:
-                        x_val = exog_t.get(svar, new_endo.get(svar, pt.zeros(n_units)))
+                        # The resolver caches this step's transform value, so a
+                        # slope on adstock(X) reads the stock build_mu used
+                        # without advancing the carry a second time.
+                        slot = _random_slope_slot(mu_specs[var], svar)
+                        if slot is not None:
+                            x_val = resolver(slot)
+                        else:
+                            x_val = exog_t.get(
+                                svar, new_endo.get(svar, pt.zeros(n_units))
+                            )
                         mu = mu + ns_map[skey] * x_val
                 for bname in sorted(pooled_by_lhs.get(var, ())):
                     bkey = f"beta_{bname}"
