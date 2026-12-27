@@ -46,6 +46,51 @@ class TestOperatorPrecedence:
         assert terms[0] == Term(variable="b", fixed_value=2.0)
         assert terms[1] == Term(variable="c")
 
+    @pytest.mark.parametrize(
+        ("grouped", "plain"),
+        [
+            ("(1)*X", "1*X"),
+            ("( 1 )*X", "1*X"),
+            ("(-0.2)*lag(sales)", "-0.2*lag(sales)"),
+            ("(2.5)*X:Z", "2.5*X:Z"),
+            ("(1e-5)*X", "1e-5*X"),
+            ("(2)*adstock(X, decay=theta)", "2*adstock(X, decay=theta)"),
+            ("(2)*(X |> adstock(decay=theta))", "2*(X |> adstock(decay=theta))"),
+        ],
+    )
+    def test_parenthesized_number_is_fixed_value(self, grouped, plain):
+        """Grouping parentheses don't turn a constant into a label (issue #735)."""
+        term = parse_spec(f"y ~ {grouped} + c").regressions[0].terms[0]
+        assert term == parse_spec(f"y ~ {plain} + c").regressions[0].terms[0]
+        assert term.fixed_value is not None
+        assert term.label is None
+
+    @pytest.mark.parametrize("token", ["(1*2)", "(1)(2)", "(b1)"])
+    def test_parenthesized_expression_is_not_evaluated(self, token):
+        term = parse_spec(f"y ~ {token}*X").regressions[0].terms[0]
+        assert term.fixed_value is None
+        assert term.label == token
+
+    def test_parenthesized_sum_raises(self):
+        with pytest.raises(ParseError):
+            parse_spec("y ~ (1+2)*X")
+
+    @pytest.mark.parametrize(
+        "number", ["nan", "inf", "-inf", "Infinity", "1e999", "-1e999"]
+    )
+    @pytest.mark.parametrize("form", ["{}", "({})", "( {} )"])
+    @pytest.mark.parametrize("term", ["X", "X:Z", "(X |> adstock(decay=theta))"])
+    def test_non_finite_coefficient_raises(self, number, form, term):
+        """``float()`` accepts these, but the model would have non-finite means."""
+        with pytest.raises(ParseError, match="must be a finite number"):
+            parse_spec(f"y ~ {form.format(number)}*{term} + c")
+
+    @pytest.mark.parametrize("token", ["info", "(info)", "nano", "infinite"])
+    def test_label_that_starts_like_a_non_finite_number(self, token):
+        term = parse_spec(f"y ~ {token}*X").regressions[0].terms[0]
+        assert term.fixed_value is None
+        assert term.label == token
+
     def test_label_applies_only_to_its_own_term(self):
         """'a*b + c*d' is two independently-labeled terms, not
         label 'a' distributing over 'b + c*d'."""

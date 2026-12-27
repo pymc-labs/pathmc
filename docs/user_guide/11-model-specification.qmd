@@ -115,6 +115,19 @@ Y ~ M + X
 
 Use labels when you need to refer to specific coefficients — for defined parameters, `effect()` path queries, or readability. Leave them off when you just need the structural relationship in the DAG.
 
+#### Fixed coefficients
+
+A **number** in front of `*` fixes the coefficient at that value instead of estimating it. A name in the same place is a label, and the coefficient is still estimated:
+
+```text
+Y ~ a*X         # Estimated coefficient labelled a
+Y ~ 1*X         # Fixed at 1
+Y ~ (1)*X       # Equivalent to 1*X
+Y ~ (-0.2)*X    # Fixed at -0.2
+```
+
+One pair of parentheses around the number is optional and changes nothing, so `(-0.2)*X` and `-0.2*X` are the same model. The number must be finite: `inf*X`, `nan*X`, and values that overflow, such as `1e999*X`, raise a `ParseError`. Arithmetic expressions are not supported: `(1/2)*X` is read as a label, so the coefficient is estimated. Write `0.5*X` instead.
+
 ### Categorical predictors
 
 String and pandas categorical columns are recognised automatically and expanded with **treatment coding**: one level is the reference (absorbed into the intercept) and every other level gets a named coefficient in its own vector, `beta_{lhs}_{variable}`, indexed by level name. Use `C()` to make the coding explicit, to declare an integer-coded column as labels, to choose the reference, or to request hierarchical shrinkage across levels. A hierarchical term pools every level around its own population mean, `mu_beta_{lhs}_{variable}`, and takes over the intercept's role instead of dropping a reference level:

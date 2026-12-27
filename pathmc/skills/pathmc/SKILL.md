@@ -63,6 +63,7 @@ The DSL is lavaan-inspired:
 - `Y ~~ X` — residual covariance
 - `indirect := a*b` — defined parameter
 - `a*X` — labeled coefficient
+- `1*X`, `(-0.2)*X` — coefficient fixed at a finite number, not estimated. One pair of parentheses is optional; arithmetic is not supported (`(1/2)*X` is read as a label and estimated, so write `0.5*X`).
 - Transforms: `adstock(x, decay=theta)`, `logistic_saturation(x, lam=lam)`; equivalent formula-string pipes such as `x |> adstock(decay=theta) |> logistic_saturation(lam=lam)`. Group a coefficient-prefixed chain: `a*(x |> adstock(decay=theta))`.
 - Categorical predictors: string columns are treatment-coded
   automatically; `C(region, reference='north')` picks the reference and
