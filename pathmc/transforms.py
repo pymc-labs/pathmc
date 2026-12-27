@@ -45,6 +45,7 @@ from pathmc._pmm_backend import (
     pmm_available,
     weibull_adstock_pmm,
 )
+from pathmc.panel import panel_row_order
 
 __all__ = ["ParamSpec", "Transform", "register_transform"]
 
@@ -161,18 +162,11 @@ def _apply_conv_panel(
     **kernel_kwargs: Any,
 ) -> Any:
     """Apply a convolution kernel per panel unit via matrix reshaping."""
-    unit_col = panel_info.unit
-    time_col = panel_info.time
     units = panel_info.unit_labels
     n_units = len(units)
     n_time = len(data) // n_units
 
-    sorted_idx = (
-        data
-        .with_row_index("__nw_row_pos__")
-        .sort([unit_col, time_col])["__nw_row_pos__"]
-        .to_numpy()
-    )
+    sorted_idx = panel_row_order(data, panel_info)
     reverse_idx = np.argsort(sorted_idx)
 
     x_sorted = x[sorted_idx]
