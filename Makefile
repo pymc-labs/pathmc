@@ -79,8 +79,19 @@ test-shard: ## Run one CI group of the per-commit selection (GROUP=1 SPLITS=4)
 	@test -n "$(GROUP)" && test -n "$(SPLITS)" || { echo "Usage: make test-shard GROUP=1 SPLITS=4"; exit 1; }
 	$(TEST_ENV) $(UV_RUN) pytest -v -n logical --dist loadfile -m "not nightly" --cov=pathmc --cov-report=term-missing --cov-fail-under=0 --splits $(SPLITS) --group $(GROUP) --splitting-algorithm least_duration
 
-record-test-durations: ## Record per-commit timings for the CI split. No fail-fast.
-	$(TEST_ENV) $(UV_RUN) pytest -v -n logical --dist loadfile -m "not nightly" --cov=pathmc --cov-report=term-missing --store-durations --durations-path "$(or $(DURATIONS_PATH),fresh.test_durations)" --junitxml "$(or $(JUNIT_PATH),fresh-junit.xml)"
+# Numba keeps compiled code until its process exits, so one process per worker
+# for the whole suite exhausts a 16 GB runner. Each group gets new processes.
+# Every group starts from the committed timings because pytest-split packs from
+# the file it then overwrites.
+record-test-durations: ## Record per-commit timings for the CI split, one group at a time. No fail-fast.
+	@rc=0; \
+	for group in 1 2 3 4; do \
+		durations="$(or $(DURATIONS_PATH),fresh.test_durations).$$group"; \
+		cp .test_durations "$$durations" || exit 1; \
+		$(TEST_ENV) $(UV_RUN) pytest -v -n logical --dist loadfile -m "not nightly" --cov=pathmc --cov-report=term-missing --cov-fail-under=0 --splits 4 --group $$group --splitting-algorithm least_duration --store-durations --clean-durations --durations-path "$$durations" --junitxml "$(or $(JUNIT_PATH),fresh-junit.xml).$$group" || rc=$$?; \
+	done; \
+	exit $$rc
+	$(UV_RUN) python scripts/merge_durations.py --groups 4 --durations "$(or $(DURATIONS_PATH),fresh.test_durations)" --junit "$(or $(JUNIT_PATH),fresh-junit.xml)"
 
 test-nightly: ## Run Tier 5 MCMC/SBC and the larger Hypothesis fuzz budget
 	$(TEST_ENV) $(UV_RUN) pytest -x -v -n logical --dist loadfile -m nightly

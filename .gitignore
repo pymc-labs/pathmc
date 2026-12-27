@@ -10,8 +10,8 @@ dist/
 .coverage.*
 coverage.xml
 htmlcov/
-fresh.test_durations
-fresh-junit.xml
+fresh.test_durations*
+fresh-junit.xml*
 drift-summary.txt
 
 # Local investigations and scratch files. Never force-add or commit contents.
