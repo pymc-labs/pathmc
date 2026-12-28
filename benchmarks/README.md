@@ -1,6 +1,8 @@
 # Reproducing posterior-query benchmarks
 
-The benchmark generators measure posterior-query latency, compilation reuse, memory, panel scans, and alternative backends. Recorded measurements and their interpretation live in the pull request that produced them; the initial report is in [PR #683](https://github.com/pymc-labs/pathmc/pull/683). Keep generated JSON in ignored scratch space.
+The benchmark generators measure posterior-query latency, compilation reuse, memory, panel scans, and alternative backends. Keep investigation scripts, notes, and generated results local in `.scratch/benchmarks/`. See [PR #683](https://github.com/pymc-labs/pathmc/pull/683) for the original posterior-query measurements.
+
+For the sampler timings and convergence diagnostics referenced by the marketing mix modeling example, see the [archived comparison from #686](https://github.com/pymc-labs/pathmc/blob/af5e00c829f8ff535606ad1f8ba46a5d983d8d04/benchmarks/README.md).
 
 ## Query latency and compilation reuse
 
@@ -45,4 +47,4 @@ JSON reports record the source commit, dirty state, dependency versions, effecti
 
 First requests normally use an existing native disk cache. `--cold-cache` isolates the PyTensor compilation directory without promising an empty operating-system or external compiler cache. ATE can reuse a preceding mean-query plan within a workload process. Peak RSS covers imports, model construction, and every query in that process, rather than one query's allocation.
 
-Check each report's status and independent oracle results before comparing timing. Publish the relevant measurements, environment, capability limits, and decisions on the PR; regenerate JSON locally when more detail is needed. The full result directory `benchmarks/results/` is also ignored to prevent accidental snapshot commits.
+Check each report's status and independent oracle results before comparing timing. Record measurements, environment, and capability limits in your local notes.

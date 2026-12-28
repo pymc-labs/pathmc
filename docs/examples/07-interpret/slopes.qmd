@@ -265,7 +265,7 @@ for model, color, label in [
     if label == "structural":
         result = model.slopes("converted", "ad_spend", slope="dydx", average_by="all")
     else:
-        result = model.slopes(slope="dydx", average_by="all")
+        result = adj.slopes(slope="dydx", average_by="all")
     lo, hi = result.hdi(prob=0.94)
     ax.errorbar(
         label,

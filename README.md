@@ -72,7 +72,9 @@ adj.ate(values=(0, 1))
 
 The DSL mirrors lavaan: `~` defines a regression of an outcome on its parents, `label*var` attaches a name to a coefficient, and `:=` defines derived quantities (such as an indirect/mediated effect) that are tracked with full posterior uncertainty.
 
-## Overview talk
+## Talks
+
+[![pathmc at PyData Global 2026](https://img.youtube.com/vi/qJEsS-CY6Qk/maxresdefault.jpg)](https://www.youtube.com/watch?v=qJEsS-CY6Qk)
 
 [![An overview of pathmc: Bayesian structural causal modeling in PyMC](https://img.youtube.com/vi/gvhBqd9Myi8/maxresdefault.jpg)](https://www.youtube.com/watch?v=gvhBqd9Myi8)
 
@@ -98,6 +100,16 @@ The DSL mirrors lavaan: `~` defines a regression of an outcome on its parents, `
 ## Documentation
 
 Documentation, concepts, and worked examples are available at [pathmc.pymc-labs.com](https://pathmc.pymc-labs.com/). The user guide covers the Bayesian workflow, model specification, transforms, identification, estimation approaches (structural vs regression adjustment), predictions/comparisons/slopes, standardized effects, and panel data, alongside runnable examples from foundations through applied models and the interpret gallery.
+
+## Agent skill
+
+pathmc ships an [Agent Skills](https://agentskills.io) skill that teaches AI coding agents how to use the library. Install it into Claude Code, Codex, Cursor or another agent with the [skills CLI](https://github.com/vercel-labs/skills):
+
+```bash
+npx skills add pymc-labs/pathmc --skill pathmc
+```
+
+The skill also ships in the wheel at `pathmc/skills/pathmc/SKILL.md`, so `great-docs skill install pathmc` installs the copy that matches your installed pathmc version.
 
 ## Contributing
 

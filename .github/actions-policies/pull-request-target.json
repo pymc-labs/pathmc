@@ -1,0 +1,25 @@
+{
+  "name": "Allow pull_request_target for PR automation",
+  "enforcement": "active",
+  "conditions": {
+    "workflow_path": {
+      "include": [
+        ".github/workflows/first-pr-assignment.yml",
+        ".github/workflows/pr-closing-issue-labels.yml",
+        ".github/workflows/welcome.yml"
+      ],
+      "exclude": []
+    }
+  },
+  "rules": [
+    {
+      "type": "restrict_action_events",
+      "parameters": {
+        "allowed_events": [
+          "pull_request_target",
+          "issues"
+        ]
+      }
+    }
+  ]
+}

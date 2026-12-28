@@ -111,6 +111,9 @@ class CategoricalCall:
     populated from the observed data before compilation and then reused for
     prediction and interventions so the coding cannot silently change.
     Which term supplies the baseline is not stored on the call.
+
+    ``source`` preserves the original DSL for explicit calls. Inferred
+    calls have no source text.
     """
 
     variable: str
@@ -118,6 +121,7 @@ class CategoricalCall:
     prior: Literal["independent", "hierarchical"] = "independent"
     levels: tuple[Any, ...] = ()
     columns: tuple[str, ...] = ()
+    source: str | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass
@@ -1114,6 +1118,7 @@ def _parse_categorical_expr(raw: str) -> CategoricalCall:
         variable=variable,
         reference=kwargs.get("reference"),
         prior=prior,
+        source=raw,
     )
 
 

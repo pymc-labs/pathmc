@@ -2,8 +2,9 @@ name: Welcome new contributors
 
 on:
   # zizmor: ignore[dangerous-triggers]
-  # pull_request_target lets this workflow welcome contributors from forks. It
-  # uses only a SHA-pinned action and does not check out or run pull request code.
+  # pull_request_target lets this workflow welcome contributors from forks.
+  # The inline script uses the event payload and the GitHub API, without a
+  # checkout or contents permission.
   pull_request_target:
     types: [opened]
   issues:
@@ -11,9 +12,15 @@ on:
 
 permissions: {}
 
+# Serialize runs for the same item so a replay can see the first welcome.
+concurrency:
+  group: welcome-${{ github.event.issue.number || github.event.pull_request.number }}
+  cancel-in-progress: false
+
 jobs:
   welcome:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     if: >-
       !contains(github.actor, '[bot]') &&
       !contains(github.actor, 'dependabot') &&
@@ -23,14 +30,61 @@ jobs:
       pull-requests: write
     steps:
       - name: Welcome first-time contributors
-        uses: actions/first-interaction@1c4688942c71f71d4f5502a26ea67c331730fa4d # v3.1.0
-        with:
-          repo_token: ${{ secrets.GITHUB_TOKEN }}
-          issue_message: |
-            👋 Welcome to pathmc, @${{ github.actor }}! Thanks for opening your first issue.
-
-            Please include a small example, the behavior you expected, and any error output. The [documentation](https://pathmc.pymc-labs.com/) may also help answer questions.
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
           pr_message: |
-            👋 Welcome to pathmc, @${{ github.actor }}! Thanks for opening your first pull request.
+            👋 Welcome to pathmc, @{actor}! Thanks for opening your first pull request.
 
             Please see the [contribution guide](https://github.com/pymc-labs/pathmc/blob/main/CONTRIBUTING.md) for development setup and checks. A first pull request is accepted for review when a maintainer has assigned you to an issue this pull request fixes. See [First pull requests](https://github.com/pymc-labs/pathmc/blob/main/CONTRIBUTING.md#first-pull-requests). If that assignment is missing, the pull request is labeled `spam?` for triage. That label is not a rejection.
+          issue_message: |
+            👋 Welcome to pathmc, @{actor}! Thanks for opening your first issue.
+
+            Please include a small example, the behavior you expected, and any error output. The [documentation](https://pathmc.pymc-labs.com/) may also help answer questions.
+        with:
+          script: |
+            const isPullRequest = context.eventName === 'pull_request_target';
+            if (!isPullRequest && context.eventName !== 'issues') {
+              throw new Error('Unsupported welcome event. Use pull_request_target or issues.');
+            }
+
+            const item = isPullRequest ? context.payload.pull_request : context.payload.issue;
+            const author = item?.user?.login;
+            const number = context.issue.number;
+            const {owner, repo} = context.repo;
+            if (!author || !context.actor || !owner || !repo || !Number.isInteger(number) || number < 1) {
+              throw new Error('Incomplete welcome event. Check the author, actor, repository and item number.');
+            }
+
+            const template = isPullRequest ? process.env.pr_message : process.env.issue_message;
+            if (!template?.includes('{actor}')) {
+              throw new Error('Welcome text is missing the {actor} placeholder. Restore the author mention.');
+            }
+
+            // The Issues API includes PRs and can filter by creator. Closed and merged items count.
+            const history = await github.paginate(github.rest.issues.listForRepo, {
+              owner, repo, creator: author, state: 'all', per_page: 100,
+            });
+            if (history.some((entry) => {
+              if (!Number.isInteger(entry?.number)) {
+                throw new Error('An author history item has no valid number. Check the GitHub Issues API response.');
+              }
+              return entry.number < number && (entry.pull_request != null) === isPullRequest;
+            })) {
+              core.info('Author already opened an item of this type.');
+              return;
+            }
+
+            const thread = {owner, repo, issue_number: number};
+            const body = template.replaceAll('{actor}', context.actor);
+            const comments = await github.paginate(github.rest.issues.listComments, {
+              ...thread, per_page: 100,
+            });
+            const trimmedBody = body.trim();
+            if (comments.some((comment) =>
+              comment.user?.login === 'github-actions[bot]' &&
+              comment.body?.trim() === trimmedBody
+            )) {
+              core.info('Welcome comment already exists.');
+              return;
+            }
+            await github.rest.issues.createComment({...thread, body});

@@ -43,11 +43,8 @@ LABEL_DESCRIPTION = (
     "First pull request does not fix an issue the author is assigned to. "
     "Triage flag, not a rejection."
 )
-# A member token sees FIRST_TIMER or FIRST_TIME_CONTRIBUTOR for a new author.
-# The workflow token cannot: pulls.get with that token, like an unauthenticated
-# read, returns NONE for those authors and still returns MEMBER, OWNER,
-# COLLABORATOR, or CONTRIBUTOR for everyone else. Flag the values this job
-# can actually observe. Do not flag the established roles.
+# NONE is ambiguous under the workflow token. The workflow checks author history
+# and repository permissions before applying the triage label.
 FIRST_TIME_ASSOCIATIONS = frozenset({"FIRST_TIMER", "FIRST_TIME_CONTRIBUTOR", "NONE"})
 # Same substring checks as .github/workflows/welcome.yml. GitHub's contains()
 # is case-sensitive, so these markers are too.
@@ -122,15 +119,13 @@ def should_flag(
     author: str,
     issues: Iterable[Mapping[str, object]],
 ) -> bool:
-    """Return whether this pull request gets the triage label and comment.
+    """Check association and assignment for a possible first pull request.
 
-    ``author_association`` is the pull request API value read by the workflow
-    token, not a member's view of the same field and not the
-    ``pull_request_target`` event value. That token reports ``NONE`` for
-    first-time authors. ``issues`` are closing references loaded from this
-    repository. A missing issue is omitted by the caller. A pull request
-    payload does not count as an issue assignment. Pass if any remaining
-    issue lists ``author``.
+    The workflow checks prior PRs and repository permissions separately.
+    ``author_association`` comes from the pull request API and can be ``NONE``
+    for returning authors. ``issues`` contains closing references loaded from
+    this repository. The caller omits missing issues. Any issue listing
+    ``author`` satisfies the assignment requirement.
     """
     if is_skipped_bot(actor):
         return False

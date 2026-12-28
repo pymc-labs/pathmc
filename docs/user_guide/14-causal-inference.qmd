@@ -3,8 +3,119 @@ title: "Causal Inference"
 guide-section: "Concepts"
 ---
 
-pathmc implements Pearl's do-operator for **interventional reasoning** and provides tools to check whether causal effects are identifiable from the DAG structure.
-For how pathmc compiles structural equations into a generative PyMC model — and the distinction between the causal DAG and the estimation graph — see the [architecture overview](how-it-works.qmd#from-structural-equations-to-the-generative-model).
+Last term, would the class have scored higher if the teacher had assigned more homework? And given the score Joe actually earned, what would **he** have scored on that same exam? You can use the same historical records and fit the same structural causal model (SCM) for both. The difference is what you ask the alternative to preserve.
+
+## Interventions and counterfactuals
+
+Pearl's causal hierarchy distinguishes three kinds of question [@pearl2018why, ch. 1]. Write $H$ for homework and $Y$ for exam score.
+
+1. **Association.** What scores did we see among students who did two units of homework? Selecting students also selects for the reasons they did more homework.
+2. **Intervention.** What scores would we see if we assigned two units? Replace the homework equation and work out the consequences. To compare average scores, we only need the mean under each policy.
+3. **Counterfactual.** Given that Joe did one unit and scored 1.50, what would he have scored with two? The teacher has to connect a result in the factual world to an outcome under a different assignment.
+
+The [`do()` example](../docs/examples/foundations/causal_do_operator.qmd) contrasts the first two. [Joe's exam](../docs/examples/effect-estimation/counterfactual.qmd) compares the last two. More generally, rung 3 lets us ask how outcomes **for the same units across worlds** go together. See [Bareinboim et al., §27.2, definitions 27.2, 27.5 and 27.6](https://ftp.cs.ucla.edu/pub/stat_ser/bareinboim-etal-ch27-acm-2021.pdf#page=12).
+
+### Two uses of an observation
+
+Training data $D$ help us learn the structural parameters, such as the slope relating homework to exam scores. Factual evidence $E=e$ tells us about the circumstances of a particular case. The same record can serve both roles. Fitting a model that includes Joe's row does not automatically carry his exam-day circumstances into a later intervention.
+
+In @fig-query-evidence, both branches use the same fitted parameters and set homework to two. The extra input on the right is Joe's record, including the score he earned **under the original assignment**.
+
+```{dot}
+//| label: fig-query-evidence
+//| fig-cap: "Information used for one parameter draw. Arrows trace computations. Only the right branch uses the factual score to infer the exam disturbance."
+//| fig-alt: "Training data supply a parameter draw to both branches. The intervention uses the class background. The counterfactual also uses Joe’s record to recover his disturbance before setting homework to two."
+//| fig-width: 6.5
+digraph {
+  graph [rankdir=TB, bgcolor="transparent", nodesep=0.35, ranksep=0.32]
+  node [shape=box, style="rounded,filled", fontname="Helvetica", fontsize=13,
+        fontcolor="#243548", color="#70839a", fillcolor="#f4f6f9", margin="0.16,0.11"]
+  edge [color="#637589", arrowsize=0.7, penwidth=1.3]
+  fit [label="Fit to class records D\nTake one parameter draw"]
+  evidence [label="Joe’s record e\nEncouragement, homework, score",
+            color="#ad4515", fillcolor="#fff2e9"]
+  {rank=same; fit; evidence}
+  node [width=2.5]
+  group [label="Use the class distribution\nof background circumstances",
+         color="#14658d", fillcolor="#e9f5fc"]
+  infer [label="Infer Joe’s circumstances\nfrom his record",
+         color="#ad4515", fillcolor="#fff2e9"]
+  policy [label="Set homework to 2\nAverage over the class",
+          color="#14658d", fillcolor="#e9f5fc"]
+  replay [label="Set homework to 2\nReuse Joe’s circumstances",
+          color="#ad4515", fillcolor="#fff2e9"]
+  node [fontname="Helvetica-Bold", fontcolor="white"]
+  mean [label="Class mean", color="#14658d", fillcolor="#14658d"]
+  score [label="Joe’s alternative score", color="#ad4515", fillcolor="#ad4515"]
+  fit -> group -> policy -> mean [color="#14658d"]
+  fit -> infer
+  evidence -> infer -> replay -> score [color="#ad4515"]
+}
+```
+
+The **disturbances** $U$ in an SCM represent inputs to the equations that the measured parents leave unexplained. They may include stable differences, transient shocks and chance events. For each draw of the parameters $\theta$, the right branch follows three steps [@pearl2016primer, §§4.2.3–4.2.4, pp. 94–98].
+
+1. **Abduction.** Condition on the evidence to infer which disturbances are compatible with the record, $p(U\mid E=e,\theta)$. This is Bayesian conditioning. In the fully observed additive example we can solve for each disturbance exactly given $\theta$. With incomplete evidence or a mechanism that cannot be inverted uniquely, several possibilities can remain.
+2. **Action.** Replace the homework equation by the chosen assignment. This is the same graph surgery used for an intervention.
+3. **Prediction.** Run the remaining equations with the inferred circumstances. When abduction leaves uncertainty, average over the compatible possibilities with their conditional probabilities.
+
+Sharing disturbances across worlds is a structural assumption. A factor that homework itself changes, such as sleep, can vary between scenarios even when the disturbance in its equation stays fixed.
+
+### Which quantity do you want?
+
+Let $Y_h$ denote the score under an assignment of $h$ units. The two questions from the opening give different roles to the observed score $y$.
+
+| | Intervention (rung 2) | Counterfactual (rung 3) |
+|---|---|---|
+| **Question** | Class mean under each policy? | Joe's score on the same exam? |
+| **Training data** | Learn parameter draws from $D$ | Use the same fitted draws |
+| **Evidence** | Baseline traits can define a group | Joe’s record $e$ includes his score |
+| **Disturbances** | Use the background distribution | Reuse those inferred from $e$ |
+| **Target** | Mean $\mathbb E[Y_h \mid D]$ | Score distribution $p(Y_2\mid E=e,D)$ |
+| **Change** | $\mathbb E[Y_2\mid D]-\mathbb E[Y_1\mid D]$ | $\mathbb E[Y_2\mid E=e,D]-y$ |
+| **pathmc** | Two [`do()`](/reference/modeling.PathModel.html#do) calls or [`ate()`](/reference/modeling.PathModel.html#ate) | [`counterfactual()`](/reference/modeling.PathModel.html#counterfactual) |
+
+For the statistical target $p(Y_2\mid E=e,D)$, a new record can inform both the parameters and the case's disturbances. In pathmc, `evidence=` conditions the disturbances within each existing parameter draw without refitting or reweighting the posterior. If a new record should also inform $\theta$, include it when fitting.
+
+**Does the date matter?** We can compare homework policies for last year's students. That's still an intervention question. Conversely, given today's exam result, what would Joe score on next week's follow-up **had he studied differently before today's exam**? The outcome lies in the future, but the evidence comes from a history that the intervention would change.
+
+**Does the number of students matter?** We can compare intervention means for a subgroup defined by baseline skills. We can also ask what fraction of students who failed would have passed under another assignment. That question links two outcomes for the same students. A counterfactual can involve a whole group and only partial evidence.
+
+### Why two averages can be enough
+
+The average treatment effect (ATE) is the difference between two intervention means. By linearity of expectation, $\mathbb E[Y_2-Y_1]=\mathbb E[Y_2]-\mathbb E[Y_1]$. We can estimate it under suitable identification assumptions even if both means are modeled. Writing potential outcomes does not by itself require us to know how each student's two outcomes pair up.
+
+Now suppose the exam is pass/fail. A randomized study tells us the pass rates under one and two units of homework are 25% and 75%. **Would a student who passed with one unit also have passed with two?** Each row below represents a quarter of the students. Read down the columns to check the rates, then across the highlighted row to answer the question.
+
+```{dot}
+//| label: fig-pass-pairings
+//| fig-cap: "Two possible pairings of pass/fail outcomes. Each row represents a quarter of the students. Shading picks out students who would pass under the first policy."
+//| fig-alt: "Both models have one pass in four at H equals 1 and three in four at H equals 2. The first model retains the original pass. The second changes it to a fail."
+//| fig-width: 6.5
+digraph {
+  graph [bgcolor="transparent"]
+  node [shape=plain, fontname="Helvetica", fontsize=14, fontcolor="#243548"]
+  pairs [label=<
+    <TABLE BORDER="0" CELLBORDER="0" CELLSPACING="2" CELLPADDING="7" BGCOLOR="white">
+      <TR><TD COLSPAN="2" BGCOLOR="#e9f5fc"><B>Pairing A</B></TD><TD WIDTH="14"></TD><TD COLSPAN="2" BGCOLOR="#e9f5fc"><B>Pairing B</B></TD></TR>
+      <TR><TD WIDTH="100">H = 1</TD><TD WIDTH="100">H = 2</TD><TD></TD><TD WIDTH="100">H = 1</TD><TD WIDTH="100">H = 2</TD></TR>
+      <TR><TD BGCOLOR="#fff2e9"><B>Pass</B></TD><TD BGCOLOR="#fff2e9"><B>Pass</B></TD><TD></TD><TD BGCOLOR="#fff2e9"><B>Pass</B></TD><TD BGCOLOR="#fff2e9"><B>Fail</B></TD></TR>
+      <TR><TD>Fail</TD><TD>Pass</TD><TD></TD><TD>Fail</TD><TD>Pass</TD></TR>
+      <TR><TD>Fail</TD><TD>Pass</TD><TD></TD><TD>Fail</TD><TD>Pass</TD></TR>
+      <TR><TD>Fail</TD><TD>Fail</TD><TD></TD><TD>Fail</TD><TD>Pass</TD></TR>
+      <TR><TD BGCOLOR="#e9f5fc"><B>25%</B></TD><TD BGCOLOR="#e9f5fc"><B>75%</B></TD><TD></TD><TD BGCOLOR="#e9f5fc"><B>25%</B></TD><TD BGCOLOR="#e9f5fc"><B>75%</B></TD></TR>
+    </TABLE>
+  >]
+}
+```
+
+In @fig-pass-pairings, the average gain is 50 percentage points either way. Under pairing A everyone who passed with one unit passes with two. Under pairing B every one of those students fails with two. Even the same causal graph ($H \to Y$), exact intervention rates and a known factual pass leave the alternative unresolved. The missing information is how the mechanism links the two outcomes. Pairing posterior parameter draws in a calculation does not supply that link. See [Bareinboim et al., §27.3, Corollary 27.1 and Example 27.7](https://ftp.cs.ucla.edu/pub/stat_ser/bareinboim-etal-ch27-acm-2021.pdf#page=24).
+
+### What pathmc supports
+
+[`counterfactual()`](/reference/modeling.PathModel.html#counterfactual) takes one case at a time in a fitted cross-sectional Gaussian model with observed variables. It supports plain predictors, numeric interactions and fitted categorical labels. Supply a scalar value for every variable in `evidence` and at least one assignment in `do=...`. You can subtract two counterfactual results using the same evidence. Keep ordinary intervention results separate.
+
+Panels, latent variables, non-Gaussian outcomes, transforms, lags and basis terms are unsupported. The follow-up and pass/fail questions above illustrate causal theory. They are outside this API. With `allow_partial_evidence=True`, pathmc warns and substitutes zeros for missing numeric inputs during abduction and for disturbances of missing outcomes. This shortcut does not integrate over missing information. Categorical labels are always required.
 
 ## Estimand, estimator, estimate
 
@@ -12,14 +123,11 @@ Modern causal inference — across the Pearl, potential outcomes, and epidemiolo
 
 | Stage | Definition | pathmc mapping |
 |---|---|---|
-| **Estimand** | The causal quantity defined by the research question and the DAG — *what* you want to learn | A query like "What is the ATE of X on Y?" expressed via `ate()`, `cate()`, or `prob()` |
+| **Estimand** | The quantity you want to learn | The average effect of changing homework from one unit to two |
 | **Estimator** | The statistical procedure that computes the estimand from data — *how* you learn it | G-computation: fit the structural model, then forward-simulate under the intervention via `do()` |
 | **Estimate** | The numerical result | The posterior distribution in the `EstimandResult` returned by `ate()`, `cate()`, `att()`, and `atu()` (or the `DoResult` returned by `do()`) |
 
-The **estimand** is determined by your research question and the causal assumptions encoded in the DAG.
-pathmc's **estimator** is [g-computation](https://en.wikipedia.org/wiki/G-computation) (Robins, 1986) — also known as the *truncated factorization formula* in Pearl's framework.
-Rather than reweighting observed data (as in IPW or matching), g-computation forward-simulates the structural model under the intervention, propagating uncertainty through the full Bayesian posterior.
-The **estimate** is the resulting posterior distribution — not a single point estimate, but a full distribution over the causal effect, with uncertainty quantified by the model.
+The question defines the estimand. The causal graph and assumptions determine whether the available data identify it. For intervention means, pathmc uses g-computation to propagate a change through the fitted structural equations. See the [architecture overview](how-it-works.qmd#from-structural-equations-to-the-generative-model) for the distinction between the causal DAG and the estimation graph.
 
 ## Pearl ↔ Potential Outcomes
 
@@ -31,7 +139,7 @@ This section maps the key concepts so that readers from either background can lo
 
 | Pearl / SCM | Potential Outcomes / Epidemiology | pathmc API |
 |---|---|---|
-| $P(Y \mid do(X = x))$ | $E[Y(x)]$ (mean potential outcome) | `model.do(set={"X": x})` |
+| $E[Y \mid do(X = x)]$ | $E[Y(x)]$ (mean potential outcome) | `model.do(set={"X": x}).mean("Y")` in a linear model |
 | $E[Y \mid do(X=1)] - E[Y \mid do(X=0)]$ | $E[Y(1) - Y(0)]$ (ATE) | `model.ate("Y", "X", values=(0, 1))` |
 | — | $E[Y(1) - Y(0) \mid T{=}1]$ (ATT) | `model.att("Y", "T")` |
 | — | $E[Y(1) - Y(0) \mid T{=}0]$ (ATU) | `model.atu("Y", "T")` |
@@ -43,18 +151,13 @@ This section maps the key concepts so that readers from either background can lo
 
 ### Key equivalences
 
-**ATE.** Under the same identification assumptions (correct DAG, no unmeasured confounders, consistency, positivity), the Pearlian ATE and the PO ATE are numerically identical:
+**ATE.** Write $\mu_x = E[Y \mid do(X=x)]$ for the mean under assignment $x$. In an SCM, $\mu_x = E[Y(x)]$. Linearity of expectation then gives
 
-$$E[Y \mid do(X=1)] - E[Y \mid do(X=0)] \;=\; E[Y(1) - Y(0)]$$
+$$\mu_1 - \mu_0 = E[Y(1) - Y(0)].$$
 
-pathmc computes the left-hand side via g-computation on the structural model. The result is the same quantity that PO-tradition methods (IPW, AIPW, matching) target — the difference is the estimation strategy, not the estimand.
+pathmc estimates the left-hand side via g-computation. Other methods, such as inverse probability weighting, can target the same effect. Identifying it from observational data requires assumptions.
 
-**Identification.** The backdoor criterion (Pearl) and conditional ignorability (PO) are two expressions of the same identification condition. When pathmc's `adjustment_sets("X", "Y")` returns a valid set $\mathbf{Z}$, that set satisfies both:
-
-- *Pearl*: $\mathbf{Z}$ blocks all backdoor paths from $X$ to $Y$
-- *PO*: $Y(x) \perp\!\!\!\perp X \mid \mathbf{Z}$ (potential outcomes are independent of treatment assignment, given $\mathbf{Z}$)
-
-**Estimation.** pathmc's `do()` implements g-computation (Robins, 1986) — the structural analog of standardization (the G-formula) in the epidemiology tradition. Rather than reweighting observed data (IPW) or matching units, g-computation forward-simulates the fitted structural model under the intervention, propagating Bayesian posterior uncertainty through the full causal chain.
+**Identification.** For backdoor adjustment, a sufficient graphical criterion is that the adjustment set $\mathbf Z$ contains no descendants of $X$ and blocks every backdoor path from $X$ to $Y$. Under the causal model this implies conditional exchangeability, $Y(x) \perp\!\!\!\perp X \mid \mathbf Z$ [@pearl2016primer, §4.3, Theorem 4.3.1]. We also need consistency and support for the treatment values in the strata we compare.
 
 ::: {.callout-tip}
 ## Coming from DoWhy?
@@ -73,7 +176,7 @@ The arrows pointing *out of* X remain — downstream variables still see the int
 
 ```{dot}
 //| label: fig-graph-surgery
-//| fig-cap: "Graph surgery under do(X = 1). Left: the observational DAG — Z confounds X and Y. Right: after do(X = 1), the incoming edge Z → X is severed and X is fixed at 1. The causal effect X → Y is now identified because the confounding path through Z is blocked."
+//| fig-cap: "Graph surgery under do(X = 1). Left: the observational DAG — Z confounds X and Y. Right: after do(X = 1), the incoming edge Z → X is severed and X is fixed at 1. Identification from observational data requires separate assumptions."
 //| fig-width: 6.5
 digraph {
   rankdir=TB
@@ -120,15 +223,18 @@ ate.mean("Y")  # posterior mean of the ATE
 ate.hdi("Y", prob=0.94)  # 94% highest density interval
 ```
 
-The result is a full posterior distribution over the causal effect, computed via PyMC graph surgery on the generative model.
+In this linear model the contrast gives a posterior distribution over the average causal effect under the assumed graph and equations.
+
 Both `.graph()` calls return Graphviz diagrams that display directly in Jupyter or Quarto. In the second diagram, arrows into `X` are cut and `X` is marked externally set; arrows out of `X` remain. `model.graph()` still shows the original structure. For a contrast such as `treatment - baseline`, inspect the two scenario graphs separately because their difference is not one intervention scenario.
 
-::: {.callout-note}
-## `kind="mean"` vs `kind="predictive"`
+### Uncertainty under intervention
 
-- `kind="mean"` (default): propagates the expected value through the causal chain — no residual noise. Good for estimating average effects.
-- `kind="predictive"`: forward-samples through the causal chain with residual noise at each endogenous variable. Good for prediction intervals and probabilistic queries.
-:::
+For a cross-sectional intervention, decide whether you need uncertainty about a mean or the spread of realized outcomes.
+
+- **`kind="mean"`** (default) propagates conditional means at each parameter draw. It uses the observed rows of background predictors and averages response means across rows by default. `average_units=False` keeps those row means. A row mean is an expectation for that profile, even if the row belongs to Joe.
+- **`kind="predictive"`** simulates outcomes with fresh process variation. It retains row-level outcomes, so an interval pooled over draws and rows can also reflect differences in background predictors. Neither mode infers a case's realized disturbances from its observed outcome.
+
+Mean propagation gives the intervention mean in the additive linear example. With a noisy mediator $M$ feeding a nonlinear response $f$, substituting the mean of $M$ can miss part of the effect. For example, $\mathbb E[M^2]=(\mathbb E[M])^2+\operatorname{Var}(M)$. To average over this variation, simulate the mediator and downstream response repeatedly and average the resulting outcomes. For uncertainty in the expected effect, keep the averages for each parameter draw separate.
 
 ## Causal queries
 
@@ -229,6 +335,10 @@ This is often the headline number for a decision: rather than "is the effect sig
 ```python
 model.prob("Y > 0", set={"X": 1.0})  # fraction of predictive draws where Y > 0
 ```
+
+A retailer might be confident that a campaign's **expected** return on investment is positive while still facing a substantial chance of losing money on the next run. To ask how likely the expected return is to be positive, compare expected returns across parameter draws. To ask how likely a single run is to turn a profit, count the share of simulated runs with positive profit, including process variation.
+
+Historical sales can inform both spending policies. Subtracting actual sales from an intervention prediction gives a gap that can include unexpected demand. To ask how the **same trading period** would have gone with different spending, we would need a model specifying which shocks carry over and evidence to infer them. The counterfactual API does not support temporal panel models.
 
 ## Standardized effects
 
@@ -351,8 +461,7 @@ The validity of any causal claim depends on assumptions that pathmc cannot verif
 
 1. **Correct DAG structure.** The user must specify the right causal graph. A misspecified DAG (e.g., omitting a confounder) produces biased effect estimates regardless of the statistical method.
 
-2. **No unmeasured confounders.** The do-operator assumes that all common causes of the treatment and outcome are observed and included in the model.
-If there are unobserved confounders, the `do()` results are biased. (When unmeasured confounding exists but a clean mediator is available, the [front-door criterion](../docs/examples/identification/causal_identification.qmd#sec-front-door) may still permit identification.)
+2. **Control of confounding.** Backdoor adjustment needs a sufficient set of observed covariates. An unblocked common cause can bias the estimate. Other strategies, such as the [front-door criterion](../docs/examples/identification/causal_identification.qmd#sec-front-door), can sometimes identify effects despite unmeasured confounding.
 
 3. **Consistency (well-defined interventions).** If a unit actually receives treatment value $x$, their observed outcome equals the potential outcome $Y(x)$.
 This rules out "multiple versions of treatment" — e.g., if `do(X = 1)` could mean different real-world interventions with different effects, the causal quantity is ill-defined.
@@ -368,11 +477,9 @@ pathmc's structural equations assume each observation is generated independently
 pathmc provides identification helpers (backdoor adjustment sets, front-door criterion, collider warnings) to assist with checking causal identifiability, but the analyst is ultimately responsible for specifying the correct DAG and defending the causal assumptions.
 
 ::: {.callout-important}
-## pathmc computes; you identify
+## What the graph can establish
 
-The `do()` operator computes the mechanical consequence of an intervention *given* the model.
-Whether that computation has a valid causal interpretation depends entirely on the assumptions encoded in the DAG.
-Always state and defend your causal assumptions before interpreting `do()` results as causal effects.
+The intervention calculation evaluates the change in the supplied model. Defend the assumptions that connect that model to the data. For a counterfactual, explain also how the model connects the same case across scenarios.
 :::
 
 ## Worked examples
@@ -384,4 +491,4 @@ For hands-on demonstrations of the concepts on this page, see:
 - [Causal Identification](../docs/examples/identification/causal_identification.qmd) — adjustment sets, collider bias, and the front-door criterion
 - [Treatment Effects with Non-Linear Models](../docs/examples/effect-estimation/ate_estimation.qmd) — why coefficients ≠ ATE in logistic models, g-computation
 - [Moderation](../docs/examples/effect-estimation/moderation.qmd) — interaction terms, CATE, and when ATT ≠ ATU
-- [The do() Operator](../docs/examples/foundations/causal_do_operator.qmd) — confounding, Simpson's paradox, and interventional queries
+- [Interventions and Counterfactuals](../docs/examples/effect-estimation/counterfactual.qmd) — two homework policies and Joe’s alternative score

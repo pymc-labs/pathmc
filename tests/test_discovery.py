@@ -13,7 +13,9 @@
 #   limitations under the License.
 """Tests for pathmc.discovery (TBFPC causal-discovery front end)."""
 
+import itertools
 import warnings
+from types import SimpleNamespace
 
 import networkx as nx
 import numpy as np
@@ -230,8 +232,6 @@ def test_is_required_directional():
 
 def test_forbidden_edge_ci_independent_and_absent(synthetic_df):
     model = _make(target="Y", forbidden_edges=[("A", "Y")])
-    # _ci_independent short-circuits to True for forbidden pairs
-    assert model._ci_independent(synthetic_df, "A", "Y", []) is True
 
     model.fit(synthetic_df, drivers=DRIVERS)
     directed = model.get_directed_edges()
@@ -347,12 +347,13 @@ def test_get_test_results_order_invariant_and_shape(synthetic_df):
 def test_recovery_fullS_pins_directed_edges(synthetic_df):
     model = _make(target="Y", target_edge_rule="fullS")
     model.fit(synthetic_df, drivers=DRIVERS)
-    # Observed empirically and pinned to lock in behaviour.
+    # Compelled target edges stay directed. C—D is absent on this sample:
+    # once the target is a candidate separator, the skeleton finds
+    # C ⊥ D | {B, Y} (no smaller set separates) and deletes the edge.
     assert model.get_directed_edges() == [("B", "Y"), ("C", "Y"), ("D", "Y")]
     assert model.get_undirected_edges() == [
         ("A", "B"),
         ("A", "C"),
-        ("C", "D"),
     ]
 
 
@@ -394,12 +395,12 @@ def test_recovery_pins_directed_edges_other_rules(
 ):
     model = _make(target="Y", target_edge_rule=rule)
     model.fit(synthetic_df, drivers=DRIVERS)
-    # Observed empirically and pinned to lock in behaviour for all three rules.
+    # Same skeleton as the fullS pin: compelled target edges stay directed,
+    # and C—D is deleted given {B, Y}.
     assert model.get_directed_edges() == expected_directed
     assert model.get_undirected_edges() == [
         ("A", "B"),
         ("A", "C"),
-        ("C", "D"),
     ]
 
 
@@ -484,7 +485,7 @@ def test_ci_independent_log_space_handles_inf_bf10():
     df = (df - df.mean()) / df.std()
 
     model = _make(target="Y")
-    assert model._ci_independent(df, "X", "Y", []) is False
+    assert model._tested_independent(df, "X", "Y", []) is False
 
     result = model.test_results[("X", "Y", frozenset())]
     assert np.isinf(result["BF10"])
@@ -612,3 +613,291 @@ def test_fit_preserves_reversible_cpdag():
     cpdag = model.to_digraph()
     for c in cdags:
         assert pathmc.same_markov_equivalence_class(c, cpdag)
+
+
+def _strong_linear_df(columns: dict[str, np.ndarray]) -> pd.DataFrame:
+    """Standardize columns from the n=8000, coefficient 1.6, noise sd 0.3 probes."""
+    df = pd.DataFrame(columns)
+    return (df - df.mean()) / df.std()
+
+
+def _mediator_with_child_df() -> pd.DataFrame:
+    """Standardized data from ``A → Y → B``, ``C → Y``."""
+    rng = np.random.default_rng(1)
+    n = 8000
+    coef, sd = 1.6, 0.3
+    a = rng.normal(size=n)
+    c = rng.normal(size=n)
+    y = coef * a + coef * c + rng.normal(scale=sd, size=n)
+    b = coef * y + rng.normal(scale=sd, size=n)
+    return _strong_linear_df({"A": a, "B": b, "C": c, "Y": y})
+
+
+def _reversible_fork_df() -> pd.DataFrame:
+    """Standardized data from ``B → A ← C``, ``B → Y`` (``Y`` is a sink)."""
+    rng = np.random.default_rng(1)
+    n = 8000
+    coef, sd = 1.6, 0.3
+    b = rng.normal(size=n)
+    c = rng.normal(size=n)
+    a = coef * b + coef * c + rng.normal(scale=sd, size=n)
+    y = coef * b + rng.normal(scale=sd, size=n)
+    return _strong_linear_df({"A": a, "B": b, "C": c, "Y": y})
+
+
+def _chain_with_sink_df(seed: int) -> pd.DataFrame:
+    """Standardized data from ``A → B → C``, ``B → Y``."""
+    rng = np.random.default_rng(seed)
+    n = 8000
+    coef, sd = 1.6, 0.3
+    a = rng.normal(size=n)
+    b = coef * a + rng.normal(scale=sd, size=n)
+    c = coef * b + rng.normal(scale=sd, size=n)
+    y = coef * b + rng.normal(scale=sd, size=n)
+    return _strong_linear_df({"A": a, "B": b, "C": c, "Y": y})
+
+
+def _collider_at_b_df() -> pd.DataFrame:
+    """Standardized data from the collider ``A → B ← C``."""
+    rng = np.random.default_rng(1)
+    n = 8000
+    coef, sd = 1.6, 0.3
+    a = rng.normal(size=n)
+    c = rng.normal(size=n)
+    b = coef * a + coef * c + rng.normal(scale=sd, size=n)
+    return _strong_linear_df({"A": a, "B": b, "C": c})
+
+
+def test_target_with_a_child_separates_drivers_and_orients_outward():
+    # A → Y → B, C → Y. Given Y, A ⊥ B and C ⊥ B, so the driver skeleton must
+    # drop those edges. The collider A → Y ← C plus Meek R1 compels Y → B;
+    # committing every target edge toward Y reverses that compelled edge.
+    model = _make(target="Y", target_edge_rule="any", bf_thresh=1.0)
+    model.fit(_mediator_with_child_df(), drivers=["A", "B", "C"])
+
+    assert model.get_directed_edges() == [("A", "Y"), ("C", "Y"), ("Y", "B")]
+    assert model.get_undirected_edges() == []
+    true = "digraph { A -> Y; C -> Y; Y -> B; }"
+    assert pathmc.same_markov_equivalence_class(model.to_digraph(), true)
+    cdags = model.get_all_cdags_from_cpdag()
+    assert len(cdags) == 1
+    assert pathmc.same_markov_equivalence_class(cdags[0], true)
+
+
+def test_required_collider_side_does_not_reverse_the_other_parent():
+    # A → Y is required, so that side is already directed when colliders are
+    # read. C must still point into Y: skipping the mixed triple lets Meek R1
+    # treat A → Y — C as a non-collider and orient Y → C.
+    model = _make(
+        target="Y",
+        target_edge_rule="any",
+        bf_thresh=1.0,
+        required_edges=[("A", "Y")],
+    )
+    model.fit(_mediator_with_child_df(), drivers=["A", "B", "C"])
+
+    assert model.get_directed_edges() == [("A", "Y"), ("C", "Y"), ("Y", "B")]
+    assert ("Y", "C") not in model.get_directed_edges()
+    assert model.get_undirected_edges() == []
+    cdags = model.get_all_cdags_from_cpdag()
+    assert cdags
+    true = "digraph { A -> Y; C -> Y; Y -> B; }"
+    assert pathmc.same_markov_equivalence_class(model.to_digraph(), true)
+    assert pathmc.same_markov_equivalence_class(cdags[0], true)
+
+
+def test_reversible_target_edge_stays_undirected_and_both_dags_are_enumerated():
+    # Fork B → A ← C, B → Y. Compelled edges are only the collider into A.
+    # B—Y is reversible: forcing it toward Y drops the other MEC member even
+    # though same_markov_equivalence_class still accepts that DAG.
+    model = _make(target="Y", target_edge_rule="any", bf_thresh=1.0)
+    model.fit(_reversible_fork_df(), drivers=["A", "B", "C"])
+
+    assert model.get_directed_edges() == [("B", "A"), ("C", "A")]
+    assert model.get_undirected_edges() == [("B", "Y")]
+    cdags = model.get_all_cdags_from_cpdag()
+    assert len(cdags) == 2
+    assert sum('"B" -> "Y"' in dag for dag in cdags) == 1
+    assert sum('"Y" -> "B"' in dag for dag in cdags) == 1
+    cpdag = model.to_digraph()
+    for dag in cdags:
+        assert pathmc.same_markov_equivalence_class(dag, cpdag)
+
+
+def test_forbidden_driver_edge_keeps_compelled_target_orientation():
+    # A → Y → B, C → Y, with A—B forbidden. The real separator is {Y}.
+    # Storing the forbidden short-circuit's untested empty set makes A—Y—B
+    # look like a collider and reverses the compelled Y → B.
+    model = _make(
+        target="Y",
+        target_edge_rule="any",
+        bf_thresh=1.0,
+        forbidden_edges=[("A", "B")],
+    )
+    model.fit(_mediator_with_child_df(), drivers=["A", "B", "C"])
+
+    assert model.get_directed_edges() == [("A", "Y"), ("C", "Y"), ("Y", "B")]
+    assert model.get_undirected_edges() == []
+    assert model.sep_sets[("A", "B")] == {"Y"}
+    true = "digraph { A -> Y; C -> Y; Y -> B; }"
+    assert pathmc.same_markov_equivalence_class(model.to_digraph(), true)
+
+
+@pytest.mark.parametrize("seed", [1, 2, 3, 7, 11])
+def test_forbidden_chain_nonedge_keeps_compelled_orientation(seed):
+    # A → B → C, B → Y. A → B is required and A—C is forbidden. The real
+    # separator is {B}. An untested empty separator orients the chain backward.
+    model = _make(
+        target="Y",
+        target_edge_rule="any",
+        bf_thresh=1.0,
+        required_edges=[("A", "B")],
+        forbidden_edges=[("A", "C")],
+    )
+    model.fit(_chain_with_sink_df(seed), drivers=["A", "B", "C"])
+
+    assert ("B", "C") in model.get_directed_edges()
+    assert ("C", "B") not in model.get_directed_edges()
+    assert ("B", "Y") in model.get_directed_edges()
+    assert ("A", "C") not in model.get_directed_edges()
+    assert ("C", "A") not in model.get_directed_edges()
+    assert model.sep_sets[("A", "C")] == {"B"}
+    true = "digraph { A -> B; B -> C; B -> Y; }"
+    assert pathmc.same_markov_equivalence_class(model.to_digraph(), true)
+
+
+def test_forbidden_nonedge_on_a_collider_still_orients_inward():
+    # A → B ← C, with A → B required and A—C forbidden. The empty set does
+    # separate A and C, and B is not in it. Skipping the forbidden pair in
+    # collider detection lets Meek R1 orient B → C.
+    model = _make(
+        target="B",
+        target_edge_rule="any",
+        bf_thresh=1.0,
+        required_edges=[("A", "B")],
+        forbidden_edges=[("A", "C")],
+    )
+    model.fit(_collider_at_b_df(), drivers=["A", "C"])
+
+    assert model.get_directed_edges() == [("A", "B"), ("C", "B")]
+    assert ("B", "C") not in model.get_directed_edges()
+    assert model.get_undirected_edges() == []
+    assert model.sep_sets[("A", "C")] == set()
+    tested = model.get_test_results("A", "C")
+    assert any(
+        r["independent"] and r["conditioning_set"] == [] and not r.get("forced")
+        for r in tested
+    )
+
+
+def test_fit_rejects_required_arrow_out_of_a_learned_collider():
+    df = _collider_at_b_df()
+    unconstrained = _make(target="B").fit(df, drivers=["A", "C"])
+    assert unconstrained.sep_sets[("A", "C")] == set()
+    assert unconstrained.get_directed_edges() == [("A", "B"), ("C", "B")]
+
+    constrained = _make(target="B", required_edges=[("B", "A")])
+    with pytest.raises(ValueError, match="no consistent DAG extension"):
+        constrained.fit(df, drivers=["A", "C"])
+
+
+def test_fit_rejects_required_arrows_into_a_learned_noncollider():
+    df = _mediator_with_child_df()
+    unconstrained = _make(target="Y").fit(df, drivers=["A", "B"])
+    assert unconstrained.sep_sets[("A", "B")] == {"Y"}
+    assert unconstrained.get_undirected_edges() == [("A", "Y"), ("B", "Y")]
+
+    constrained = _make(target="Y", required_edges=[("A", "Y"), ("B", "Y")])
+    with pytest.raises(ValueError, match="no consistent DAG extension"):
+        constrained.fit(df, drivers=["A", "B"])
+
+
+def test_fit_rejects_inconsistent_conservative_orientations():
+    rng = np.random.default_rng(1)
+    y = rng.normal(size=8000)
+    b = 1.6 * y + rng.normal(size=len(y))
+    c = 1.98 * y + rng.normal(size=len(y))
+    d = 1.5 * b + 1.9 * c + rng.normal(size=len(y))
+    a = 1.035 * d + rng.normal(size=len(y))
+    df = _strong_linear_df({"Y": y, "B": b, "C": c, "D": d, "A": a})
+    model = _make(
+        target="Y", target_edge_rule="conservative", required_edges=[("Y", "B")]
+    )
+    model.fit(df, drivers=["B"])
+    previous_graph = model.to_digraph()
+
+    # Retaining conservative target adjacencies can make the collider
+    # evidence incompatible with the true required edge Y -> B.
+    with pytest.raises(ValueError, match="no consistent DAG extension"):
+        model.fit(df, drivers=DRIVERS)
+
+    assert model.to_digraph() == previous_graph
+    assert model.get_directed_edges() == [("Y", "B")]
+    assert len(model.get_all_cdags_from_cpdag()) == 1
+
+
+def test_fit_rejects_chordless_cycle_without_colliders(monkeypatch):
+    # Simulate CI results that leave A -- B -- C -- Y -- A with no identified
+    # collider. Every acyclic orientation would introduce one.
+    separators = {
+        frozenset(("A", "C")): {"B", "Y"},
+        frozenset(("B", "Y")): {"A", "C"},
+    }
+
+    def independent(df, x, y, cond):
+        return set(cond) == separators.get(frozenset((x, y)))
+
+    model = _make(target="Y")
+    monkeypatch.setattr(model, "_tested_independent", independent)
+    with pytest.raises(ValueError, match="no consistent DAG extension"):
+        model.fit(pd.DataFrame(), drivers=["A", "B", "C"])
+
+    assert model.get_directed_edges() == []
+    assert model.get_undirected_edges() == []
+
+
+@pytest.mark.parametrize(
+    "required",
+    [[("Y", "A"), ("A", "Y")], [("Y", "A"), ("A", "B"), ("B", "Y")]],
+)
+def test_required_cycle_raises_before_ci_tests(required):
+    model = _make(target="Y", required_edges=required)
+    with pytest.raises(ValueError, match="required_edges contains a directed cycle"):
+        model.fit(pd.DataFrame(), drivers=["A", "B"])
+
+
+def test_meek_closure_with_required_edge_orients_the_compelled_edge():
+    rng = np.random.default_rng(1)
+    a = rng.normal(size=8000)
+    c = 1.4 * a + rng.normal(size=len(a))
+    y = 0.8 * a + 1.3 * c + rng.normal(size=len(a))
+    b = 0.65 * c + 0.9 * y + rng.normal(size=len(a))
+    df = _strong_linear_df({"A": a, "C": c, "Y": y, "B": b})
+
+    # A -> Y -> B and C -- A, with A and B nonadjacent. If B -> C, then
+    # avoiding a new collider would require C -> A, closing the cycle.
+    model = _make(target="Y", required_edges=[("A", "Y")]).fit(
+        df, drivers=["A", "B", "C"]
+    )
+    assert model.get_directed_edges() == [("A", "Y"), ("C", "B"), ("Y", "B")]
+    assert model.get_undirected_edges() == [("A", "C"), ("C", "Y")]
+    assert len(model.get_all_cdags_from_cpdag()) == 3
+
+
+@pytest.mark.parametrize("phase", ["_test_target_edges", "_test_driver_skeleton"])
+def test_first_ci_separator_stops_generating_conditioning_sets(monkeypatch, phase):
+    drivers = ["A", "B", "C", "D"]
+
+    def guarded_combinations(items, size):
+        if items is not drivers and size:
+            pytest.fail("Generated a nonempty conditioning set after separation")
+        return itertools.combinations(items, size)
+
+    monkeypatch.setattr(
+        pathmc.discovery, "it", SimpleNamespace(combinations=guarded_combinations)
+    )
+    model = _make(target="Y")
+    monkeypatch.setattr(model, "_tested_independent", lambda *args: True)
+    getattr(model, phase)(pd.DataFrame(), drivers)
+    assert model.sep_sets
+    assert not any(model.sep_sets.values())

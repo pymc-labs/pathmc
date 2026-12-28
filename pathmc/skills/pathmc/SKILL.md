@@ -208,6 +208,7 @@ The DSL is lavaan-inspired:
 - Configure custom priors via `Prior` objects from `pymc_extras`.
 - Run `fit()` with PyMC's NUTS sampler (or `nutpie` / `numpyro` via
   the `samplers` extra).
+
 - Query `ate`/`cate`/`att`/`atu`/`prob`/`effect` with full posterior
   uncertainty.
 - Fit a DAG-derived backdoor adjustment model via `adjustment_model()`
@@ -241,8 +242,7 @@ The DSL is lavaan-inspired:
 
 **Out of scope (do not attempt):**
 
-- **Latent variables / SEM measurement models** (the `=~` operator).
-  Out of scope in v0.1; on the post-v1 roadmap.
+- **The `=~` measurement operator.** Supported latent dynamics use explicit state equations with `latent=[...]`, `families={"a": "latent_normal"}`, and observed indicators such as `y ~ 0 + 1*a` instead.
 - **Categorical labels in the interpret API** (`predictions()`,
   `comparisons()`, `slopes()`, `att()`, `atu()`, `effect()`). Use
   `m.do(set={"region": "south"})`, `m.ate("Y", "region", values=(a, b))`,
@@ -250,12 +250,24 @@ The DSL is lavaan-inspired:
 - **Categorical outcomes, interactions, transforms, or panel models.**
   Only cross-sectional treatment / cell-means coding of predictors is
   supported.
+- **Quasi-experimental designs** where identification comes from the
+  study design rather than a DAG: difference-in-differences, synthetic
+  control, interrupted time series, regression discontinuity or kink,
+  and instrument-based designs. Point the user to
+  [CausalPy](https://github.com/pymc-labs/CausalPy) and its
+  choosing-causalpy-methods skill.
 - **Editing the compiled `pm.Model` object directly.** pathmc owns the
   graph; mutating it bypasses the introspection layer and breaks
   `do()` propagation. To customize, change the spec or pass `priors=`
   / `families=` to `model()`.
 
 ## Patterns
+
+### Select a sampling backend
+
+Use `m.fit(nuts_sampler="pymc", ...)`, `m.fit(nuts_sampler="numpyro", ...)`, or `m.fit(nuts_sampler="nutpie", backend="numba", ...)` / `backend="jax"`. Nutpie's compiler backend and gradient backend are separate: JAX autodifferentiation uses `compile_kwargs={"gradient_backend": "jax"}`.
+
+Sparse stochastic AR(1) panels with one and three units are tested on CPU with float64 using PyMC 6.3.2, PyTensor 3.3.6, nutpie 0.16.10, NumPyro 0.21.0, and JAX 0.10.1. Nutpie supports imputation in these tested cases. Use short fits to check execution. When comparing samplers, check multiple-chain convergence diagnostics and end-to-end effective samples per second. Keep the singleton unit axis and rebuild the model when the number of units or periods changes.
 
 ### Inspect before sampling (data-free DAG exploration)
 

@@ -10,14 +10,14 @@ dist/
 .coverage.*
 coverage.xml
 htmlcov/
-fresh.test_durations
-fresh-junit.xml
+fresh.test_durations*
+fresh-junit.xml*
 drift-summary.txt
 
-# Agent/developer scratch space — never commit contents.
+# Local investigations and scratch files. Never force-add or commit contents.
 .scratch/
 
-# Generated benchmark measurements are reported on PRs.
+# Keep generated benchmark measurements local.
 /benchmarks/results/
 
 # Ignore accidental agent PR-summary drafts.
@@ -45,3 +45,10 @@ _freeze/**/libs/
 # Local Cursor agent tooling (subagents, skills, commands). Developer-local;
 # not part of the package.
 .cursor/
+
+# PyTensor compile cache written in the workspace by CI (see ci.yml)
+.pytensor/
+compile-marker
+pytensor-cache.tgz
+
+worktrees/

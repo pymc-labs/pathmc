@@ -169,10 +169,26 @@ def _select_adjustment_set(
 
 
 def _default_formula(
-    outcome: str, treatment: str, adjustment_set: frozenset[str]
+    outcome: str,
+    treatment: str,
+    adjustment_set: frozenset[str],
+    parent_spec: Spec,
 ) -> str:
-    """Build the default reduced regression formula."""
-    predictors = [treatment] + sorted(adjustment_set)
+    """Build the reduced formula with the outcome's categorical declarations."""
+    expressions: dict[str, str] = {}
+    for reg in parent_spec.regressions:
+        for term in reg.terms:
+            call = term.categorical
+            source = call.source if call is not None else None
+            if reg.lhs == outcome:
+                # A bare outcome term keeps its data-inferred coding, even if
+                # another equation explicitly sets a different categorical prior.
+                expressions[term.variable] = source or term.variable
+            elif source is not None:
+                expressions.setdefault(term.variable, source)
+    predictors = (
+        expressions.get(name, name) for name in (treatment, *sorted(adjustment_set))
+    )
     return f"{outcome} ~ " + " + ".join(predictors)
 
 
@@ -505,7 +521,12 @@ class AdjustmentModel:
             )
 
         if formula is None:
-            formula_str = _default_formula(outcome_name, treatment_name, selected_set)
+            formula_str = _default_formula(
+                outcome_name,
+                treatment_name,
+                selected_set,
+                parent._spec,
+            )
             reduced_spec = parse_spec(formula_str)
         else:
             formula_str = formula

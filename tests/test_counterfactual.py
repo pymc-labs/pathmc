@@ -34,7 +34,7 @@ ANALYTICAL_Y_CF = 1.90
 
 @pytest.fixture(scope="module")
 def encouragement_model(mock_pymc_sample_module):
-    """Encouragement design from docs/examples/02-effect-estimation/counterfactual.qmd."""
+    """Encouragement design from docs/examples/03-effect-estimation/counterfactual.qmd."""
     rng = np.random.default_rng(42)
     n = 500
     X = rng.normal(size=n)
@@ -75,6 +75,36 @@ def _manual_counterfactual(
 
 
 class TestCounterfactual:
+    def test_same_homework_gain_from_different_baselines(self, mock_pymc_sample):
+        """A constant slope gives the same gain for each draw, even as slopes vary."""
+        data = pd.DataFrame({
+            "X": [-1.0, 0.5, 2.0, 3.0],
+            "H": [0.0, 1.0, 1.5, 2.5],
+            "Y": [-1.0, 1.5, 2.0, 3.0],
+        })
+        model = pathmc.model("H ~ a*X\nY ~ b*X + c*H", data=data)
+        post = _posterior(model.fit(random_seed=42))
+        beta = post["beta_Y"]
+        intercept = beta.sel(Y_predictors="Intercept").values.ravel()
+        b = beta.sel(Y_predictors="X").values.ravel()
+        c = beta.sel(Y_predictors="H").values.ravel()
+        evidence = {"X": JOE_X, "H": JOE_H, "Y": JOE_Y}
+
+        baseline = model.do(set={"H": JOE_H})
+        policy = model.do(set={"H": H_NEW})
+        factual = model.counterfactual(evidence=evidence, do={"H": JOE_H})
+        alternative = model.counterfactual(evidence=evidence, do={"H": H_NEW})
+
+        # A nonzero sample mean catches replacing every background input by zero.
+        expected = intercept + b * data["X"].mean() + c * JOE_H
+        np.testing.assert_allclose(baseline.draws("Y"), expected, atol=1e-10, rtol=0)
+        np.testing.assert_allclose(factual.draws("Y"), JOE_Y, atol=1e-10, rtol=0)
+        assert not np.allclose(policy.draws("Y"), alternative.draws("Y"))
+        for gain in (policy - baseline, alternative - factual):
+            np.testing.assert_allclose(
+                gain.draws("Y"), c * (H_NEW - JOE_H), atol=1e-10, rtol=0
+            )
+
     def test_joe_counterfactual_matches_analytical(self, encouragement_model):
         result = encouragement_model.counterfactual(
             evidence={"X": JOE_X, "H": JOE_H, "Y": JOE_Y},

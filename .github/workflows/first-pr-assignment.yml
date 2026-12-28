@@ -24,12 +24,6 @@ jobs:
     name: Flag if the author is not assigned
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    # Skip bots the same way as welcome.yml. Do not gate on
-    # github.event.pull_request.author_association: this event reports NONE
-    # for first-time authors, and so does pulls.get with the workflow token.
-    # The script reads the API value and the helper flags FIRST_TIMER,
-    # FIRST_TIME_CONTRIBUTOR, and that token's NONE. It does not flag
-    # MEMBER, OWNER, COLLABORATOR, or CONTRIBUTOR.
     if: >-
       !contains(github.actor, '[bot]') &&
       !contains(github.actor, 'dependabot') &&
@@ -60,6 +54,7 @@ jobs:
               'first_pr_assignment.py',
             );
             const pullRequest = context.payload.pull_request;
+            const author = pullRequest.user;
             const marker = '<!-- pathmc-first-pr-assignment -->';
 
             function statusOf(error) {
@@ -85,6 +80,28 @@ jobs:
                 encoding: 'utf8',
                 env: {PATH: process.env.PATH, ...extraEnv},
               });
+            }
+
+            if (!author?.login || !author?.id) {
+              throw new Error('The pull request has no author login or ID. Check the event payload before applying triage.');
+            }
+
+            // The workflow token can report NONE for both newcomers and returning
+            // authors. Count earlier PRs in every state, including closed unmerged PRs.
+            // The repository issues endpoint supports both creator filtering and PRs.
+            const history = await github.paginate(github.rest.issues.listForRepo, {
+              ...context.repo,
+              creator: author.login,
+              state: 'all',
+              per_page: 100,
+            });
+            if (history.some(item =>
+              item.user?.id === author.id &&
+              item.pull_request != null &&
+              item.number < pullRequest.number
+            )) {
+              core.info('No triage flag: author already opened a pull request.');
+              return;
             }
 
             const bodyFile = writeTemp('pr-body.txt', pullRequest.body || '');
@@ -151,10 +168,7 @@ jobs:
             const issuesFile = writeTemp('loaded-issues.json', JSON.stringify(loaded));
             const decision = JSON.parse(
               runHelper(['should-flag', '--issues-file', issuesFile], {
-                PR_AUTHOR:
-                  pullRequest.user && pullRequest.user.login
-                    ? pullRequest.user.login
-                    : '',
+                PR_AUTHOR: author.login,
                 PR_ACTOR: context.actor,
                 PR_ASSOCIATION: association,
               }),
@@ -163,6 +177,17 @@ jobs:
               core.info(
                 'No triage flag: author is assigned to a closing issue, or the check does not apply.',
               );
+              return;
+            }
+
+            // Public repositories report read access even for non-collaborators.
+            // Check the role name because the legacy permission maps triage to read.
+            const {data: access} = await github.rest.repos.getCollaboratorPermissionLevel({
+              ...context.repo,
+              username: author.login,
+            });
+            if (access.role_name === 'triage' || ['write', 'admin'].includes(access.permission)) {
+              core.info('No triage flag: author has an established repository role.');
               return;
             }
 

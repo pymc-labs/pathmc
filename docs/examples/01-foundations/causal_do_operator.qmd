@@ -14,9 +14,7 @@ Obviously not — the association between lighters and cancer is not causal. Smo
 
 This distinction between *conditioning* and *intervening* is the foundation of causal inference [@pearl2016primer, §3.1–3.2]. In notation: $P(Y \mid X = x)$ tells us what we *observe* among units with a particular $X$ value, while $P(Y \mid do(X = x))$ tells us what *would happen* if we set $X$ by intervention, severing all non-causal paths into $X$.
 
-pathmc makes the distinction concrete: filter the data to see what happens when `X = x`, or use `do(X = x)` to simulate an intervention. When confounding is present, the two give different answers — and only `do()` answers the causal question.
-
-This notebook first builds intuition for *why* the distinction matters, then walks through pathmc's full interventional API.
+Filtering the data gives us the first comparison. For the second, we need causal assumptions. We'll use `do()` on a model that includes the common cause, then see how the answer changes when we randomize the treatment.
 
 ## The confounded model
 
@@ -97,7 +95,7 @@ plt.tight_layout()
 plt.show()
 ```
 
-The gap between the gray and black lines *is* confounding bias. The raw slope picks up both `X → Y` and the spurious `X ← Z → Y` path. To recover the causal effect, we need to either adjust for `Z` or use `do()`.
+The gray line picks up both the effect along `X → Y` and the association along `X ← Z → Y`. The gap also includes sampling variation. To estimate the effect, we'll model the role of `Z` explicitly.
 
 ## Seeing: P(Y | X = x)
 
@@ -128,23 +126,29 @@ The seeing difference is far larger than the true causal effect of 0.4. The `mea
 
 ## Doing: P(Y | do(X = x))
 
-The `do()` operator performs **graph surgery** [@pearl2009causality]: it severs all arrows into `X` and forces it to a value. This simulates an experiment where we *assign* `X`, breaking the link between `Z` and `X`. The post-intervention DAG has no `Z → X` edge, so `Z` no longer confounds the estimate.
+A hard intervention replaces the equation for `X` and cuts its incoming arrows [@pearl2009causality, §3.2]. This is **graph surgery**. Now `Z` no longer determines the assigned value of `X`. We still need to account for `Z` when we learn the effect of `X` on `Y` from the original data.
 
 ```{python}
+# | echo: true
+# | code-fold: false
 spec = """
-X ~ Z
-Y ~ X + Z
+X ~ a*Z
+Y ~ b*X + c*Z
 """
 
 model = pathmc.model(spec, data=df)
-model.equations()
+model.equations(show="structural")
 ```
 
 ```{python}
-model.fit(random_seed=42)
+# | code-fold: true
+# | code-summary: "Fit the model"
+_ = model.fit(progressbar=False)
 ```
 
 ```{python}
+# | echo: true
+# | code-fold: false
 r_do_lo = model.do(set={"X": 0.0})
 r_do_hi = model.do(set={"X": 1.0})
 
@@ -152,11 +156,17 @@ causal_contrast = r_do_hi - r_do_lo
 causal_contrast
 ```
 
-The `do()` contrast uses the *same* 0-to-1 comparison as the seeing calculation above, but now the estimate lands on the true causal effect (`TRUE_EFFECT = 0.4`). Graph surgery breaks the $Z \to X$ link, so high $X$ no longer implies high $Z$ — the confounding path is severed.
+Both comparisons move from 0 to 1. The fitted outcome equation accounts for $Z$ and both interventions use the same mix of $Z$ values. Together these let us estimate the simulated effect of 0.4.
+
+::: {.callout-note}
+## What if we already know the outcome?
+
+Comparing two modeled interventions estimates the change in the mean, even for a past cohort. Subtracting someone's recorded outcome from `r_do_hi.mean("Y")` would mix that person's result with a group average. To ask what would have happened to them on the same occasion, use their evidence to construct the alternative. See [Interventions and counterfactuals](../../../user-guide/causal-inference.qmd#interventions-and-counterfactuals) and [Joe's exam](../effect-estimation/counterfactual.qmd).
+:::
 
 ## Side by side: seeing ≠ doing
 
-The `.ate()` method wraps the entire do-calculus pipeline into a single call: specify the outcome, the treatment, and two contrast values, and pathmc returns an `EstimandResult` — a full posterior over the causal effect that already knows its outcome variable.
+Pass the outcome, treatment and two assignment values to `.ate()`. The returned `EstimandResult` remembers the outcome you chose.
 
 ```{python}
 ate = model.ate("Y", "X", values=(0.0, 1.0))
@@ -167,7 +177,7 @@ The result table shows the posterior mean, HDI, P(> 0), and draw count — no se
 
 ```{python}
 # | label: fig-seeing-vs-doing-confounded
-# | fig-cap: "Under confounding, the conditional difference (seeing) overestimates the causal effect by more than 2×. The do-operator recovers the true effect of 0.4. Black dashed line marks the true DGP value."
+# | fig-cap: "The conditional difference and posterior mean intervention contrast under confounding. Bars mark the 94% HDI for the contrast. The dashed line marks the true effect."
 # | code-fold: true
 
 fig, ax = plt.subplots(figsize=(FIG_WIDTH, FIG_HEIGHT * 0.65))
@@ -219,8 +229,15 @@ df_rand = pd.DataFrame({"X": X_rand, "Y": Y_rand})
 ```
 
 ```{python}
+# | echo: true
+# | code-fold: false
 model_rand = pathmc.model("Y ~ X", data=df_rand)
-model_rand.fit(random_seed=42)
+```
+
+```{python}
+# | code-fold: true
+# | code-summary: "Fit the model"
+_ = model_rand.fit(progressbar=False)
 ```
 
 Without confounding, the regression slope of Y on X — the "seeing" estimate — should match the do-operator ATE. Both should recover the true causal effect.
@@ -237,7 +254,7 @@ ate_rand
 
 ```{python}
 # | label: fig-seeing-vs-doing-unconfounded
-# | fig-cap: "Without confounding (randomized X), the OLS slope and the do-operator agree — both recover the true causal effect of 0.4."
+# | fig-cap: "OLS slope and posterior mean intervention contrast under random assignment. Bars mark the 94% HDI for the contrast. The dashed line marks the true effect."
 # | code-fold: true
 
 fig, ax = plt.subplots(figsize=(FIG_WIDTH, FIG_HEIGHT * 0.65))
@@ -345,9 +362,9 @@ contrast
 
 Since the model is linear, the effect should scale proportionally: a shift of 3 units in `X` should produce roughly `3 × 0.4 = 1.2` units of change in `Y`.
 
-### Inspecting individual do() results
+### Inspecting a single scenario
 
-Each `DoResult` holds the posterior-predictive distribution for every variable under the intervention:
+For the default mean calculation here, `DoResult` holds the assigned value of $X$ and the mean of $Y$ across rows for each posterior draw.
 
 ```{python}
 scenario = model.do(set={"X": 1.0})
@@ -358,16 +375,17 @@ print(f"E[X | do(X=1)]:  {scenario.mean('X'):.3f}")
 
 ### Mean vs predictive propagation
 
-By default, `do()` uses `kind="mean"`, which propagates deterministically through the DAG — each variable is computed as the exact linear combination of its parents' values and the posterior coefficient draws.
-This captures **parameter uncertainty** but not **residual noise**.
-
-With `kind="predictive"`, residual noise is added at each step: for Gaussian variables, a draw from `Normal(0, sigma)` using the posterior sigma; for Bernoulli variables, a binary draw from `Bernoulli(p)`.
-The result is a full **posterior predictive distribution** that reflects both sources of uncertainty.
+With `kind="mean"`, each parameter draw gives one mean outcome for this covariate mix. With `kind="predictive"`, pathmc draws an outcome for each row, including fresh Gaussian variation around its conditional mean. The predictive interval pools those outcomes over rows and draws. Neither calculation infers anyone's disturbance from their recorded outcome.
 
 ```{python}
+# | echo: true
+# | code-fold: false
 r_mean = model.do(set={"X": 1.0}, kind="mean")
 r_pred = model.do(set={"X": 1.0}, kind="predictive")
+```
 
+```{python}
+# | code-fold: true
 hdi_mean = r_mean.hdi("Y")
 hdi_pred = r_pred.hdi("Y")
 
@@ -379,8 +397,7 @@ print(
 )
 ```
 
-The predictive HDI is wider because it includes residual variation around the regression line.
-Use `kind="mean"` when you want to isolate the causal effect (parameter uncertainty only), and `kind="predictive"` when you want to predict the actual distribution of outcomes under an intervention.
+The first interval describes uncertainty in the **mean** for these rows. The second describes the spread of **outcomes**, which also reflects differences in $Z$ and fresh disturbances. In nonlinear chains, substituting a mediator's mean can change the downstream expectation. See [uncertainty under intervention](../../../user-guide/causal-inference.qmd#uncertainty-under-intervention).
 
 ## Subgroup treatment effects: ATT and ATU
 
@@ -436,8 +453,15 @@ print(f"E[X | T=0] = {X_att[T_att == 0].mean():.2f}")
 Because `X` positively affects both treatment probability and the treatment effect size (via the interaction), the treated subgroup has higher `X` on average, making ATT > ATE > ATU.
 
 ```{python}
+# | echo: true
+# | code-fold: false
 model_att = pathmc.model("Y ~ T + X + T:X", data=df_att)
-model_att.fit(random_seed=42)
+```
+
+```{python}
+# | code-fold: true
+# | code-summary: "Fit the model"
+_ = model_att.fit(progressbar=False)
 ```
 
 ```{python}
@@ -463,7 +487,7 @@ In a linear model without interactions, all three are equal. They diverge when t
 
 ## When do() is not enough
 
-`do()` assumes the DAG is correctly specified and all confounders are measured. If there is an unobserved common cause of `X` and `Y` that is not in the model, the `do()` result will still be biased — the method computes the *mechanical consequence* of the intervention under the given model, not ground truth.
+`do()` computes the consequences of the equations you supplied. Leaving out a common cause such as $Z$ can bias the effect estimate. Cutting the incoming arrows at query time cannot repair a confounded fit.
 
 Always pair `do()` with careful thinking about your causal assumptions. See [Causal Identification](../identification/causal_identification.qmd) for how to verify that your model identifies the effect you want, including what to do when confounders are unobserved.
 
@@ -486,5 +510,5 @@ Think of an association in your domain that you suspect is confounded:
 - **Education**: Students who attend tutoring perform better on exams — but students who seek tutoring may already be more motivated.
 - **Medicine**: Patients who take a supplement report feeling better — but patients who buy supplements may also exercise more and eat better.
 
-In each case, ask: "If I *forced* the treatment on a random person, would the outcome change?" That's the `do()` question.
+In each case, ask how the distribution of outcomes would change if we assigned the treatment. Which common causes would we have to account for to estimate that change?
 :::
