@@ -93,7 +93,17 @@ from pathmc.panel import (
     normalize_initial_states,
     observed_means_by_time,
 )
+from pathmc.measurement import (
+    _check_identification,
+)
 from pathmc.parse import Spec, parse_spec
+from pathmc.sem import check_formulation, compile_marginal
+from pathmc.sem_spec import ResolvedMeasurement, prepare_measurement_model
+from pathmc import sem_results as sr
+from pathmc.factor_scale import sampler_scale_variables
+from pathmc.sem_introspect import build_measurement_priors
+from pathmc.sem_report import SEMReport, build_sem_report
+from pathmc.sem_results import FitMeasures
 from pathmc.refute import PlaceboRefutationResult, refute_placebo as _refute_placebo
 from pathmc.sensitivity import SensitivityResult, compute_sensitivity
 from pathmc.scaling import (
@@ -533,10 +543,13 @@ class PathModel:
         *,
         initial_internal: Mapping[str, np.ndarray] | None = None,
         initial_explicit: bool = False,
+        formulation: str | None = None,
     ) -> None:
         from pathmc.priors import default_priors, merge_priors
 
         self._spec = spec
+        # "marginal" or "conditional" for a measurement model, None otherwise.
+        self._formulation = formulation
         self._graph_info = graph_info
         self._data = data
         self._panel_info = panel_info
@@ -564,6 +577,7 @@ class PathModel:
         self._initial_explicit = initial_explicit
         self._initial_baseline: InitialBaseline | None = None
         self._construction: dict[str, Any] | None = None
+        self._measurement: ResolvedMeasurement | None = None
         self._query_cache = QueryCache()
         # Fit-time data-basis state. Later compiles (predictions, set_priors)
         # replay it so knots are not recomputed on a query frame.
@@ -620,6 +634,16 @@ class PathModel:
                 f"m = pathmc.model(spec, data=df)"
             )
 
+    def _reject_measurement_model(self, method_name: str) -> None:
+        """Raise for a method that does not yet account for latent factors."""
+        if self._graph_info.latent_factors:
+            raise NotImplementedError(
+                f"{method_name}() is not supported for measurement models (=~) "
+                "yet: it assumes every variable without an equation is "
+                "observed. Use do() for interventional queries, or fit the "
+                f"structural part without '=~' to run {method_name}()."
+            )
+
     def _require_fitted(self, method_name: str) -> xr.DataTree:
         """Return the posterior DataTree, or raise if not fitted.
 
@@ -655,11 +679,7 @@ class PathModel:
             replay_states=self._frozen_basis_states,
         )
 
-        block_vars = (
-            set().union(*self._graph_info.residual_blocks)
-            if self._graph_info.residual_blocks
-            else set()
-        )
+        block_vars = set().union(*self._graph_info.joint_residual_groups)
 
         scan_info = getattr(self._gen_model, "_pathmc_panel_scan", None)
 
@@ -684,7 +704,17 @@ class PathModel:
                     )
                 observations[var] = vals
 
-        if observations:
+        if self._formulation == "marginal":
+            # The conditional model stays the generative model behind do()
+            # and simulate(); estimation integrates the factors out.
+            self._pymc_model = compile_marginal(
+                self._spec,
+                self._data,
+                self._graph_info,
+                self._families,
+                self._priors,
+            )
+        elif observations:
             self._pymc_model = pm.observe(self._gen_model, observations)
         else:
             self._pymc_model = self._gen_model
@@ -896,10 +926,17 @@ class PathModel:
 
     def _build_equations(self) -> EquationList:
         """Build structural equations from the spec."""
-        return build_equations(self._spec, latent=self._latent, families=self._families)
+        return build_equations(
+            self._spec,
+            latent=self._latent,
+            families=self._families,
+            graph_info=self._graph_info,
+        )
 
     def _build_priors(self) -> PriorTable:
         """Build prior table from the spec and config."""
+        if self._graph_info.latent_factors:
+            return build_measurement_priors(self._spec, self._graph_info, self._priors)
         return build_priors(
             self._spec,
             families=self._families,
@@ -982,7 +1019,9 @@ class PathModel:
         assert self._gen_model is not None
         assert self._data is not None
         sampling_model = self._gen_model
-        if (
+        if self._measurement is not None:
+            sampling_model = self._predictive_gen_model()
+        elif (
             self._graph_info.residual_blocks
             and getattr(self._gen_model, "_pathmc_panel_scan", None) is None
         ):
@@ -1018,13 +1057,35 @@ class PathModel:
         with sampling_model, _observed_carry(sampling_model, False):
             return pm.sample_prior_predictive(**kwargs)
 
-    def summary(self) -> pd.DataFrame:
+    @property
+    def _sign_anchors(self) -> Mapping[str, frozenset[str]]:
+        """The resolved measurement model's sign anchors; empty for path models."""
+        if self._measurement is None:
+            return {}
+        return self._measurement.sign_anchors
+
+    def summary(self, *, raw: bool = False) -> pd.DataFrame:
         """Return a posterior summary table.
+
+        In a measurement model the sampler draws every factor on a unit
+        scale with a sign-free anchor loading, so the sampled ``*_raw``
+        parameters have two mirror-image modes and look unconverged across
+        chains (see :mod:`pathmc.factor_scale`). By default the table shows
+        only the reported parameters computed from them, which agree across
+        modes, and leaves out the per-row factor values and draws of the
+        conditional formulation. Path models are unaffected.
+
+        Parameters
+        ----------
+        raw : bool, default False
+            Include the sampled ``*_raw`` parameters and, under
+            ``formulation="conditional"``, the per-row factor draws. Use it
+            to inspect sampler behaviour, not to report estimates.
 
         Returns
         -------
         pd.DataFrame
-            ArviZ summary of all model parameters. Columns are
+            ArviZ summary of the model parameters. Columns are
             full-precision floats; apply ``.round()`` downstream as
             needed.
 
@@ -1035,7 +1096,24 @@ class PathModel:
             ``.fit()``.
         """
         idata = self._require_fitted("summary")
-        return az.summary(idata, round_to="none")
+        if not self._graph_info.latent_factors:
+            return az.summary(idata, round_to="none")
+        hidden = (
+            set()
+            if raw
+            else sampler_scale_variables(
+                self._graph_info.latent_factors,
+                self._graph_info.topological_order,
+                self._gen_model,
+            )
+        )
+        shown = [v for v in idata.posterior.data_vars if v not in hidden]
+        # One call per variable: ArviZ stacks every variable over the union
+        # of all their dims, and a conditional fit's per-row variables each
+        # bring an unnamed dim, which overflows NumPy's 32-dimension limit.
+        return pd.concat([
+            az.summary(idata, var_names=[v], round_to="none") for v in shown
+        ])
 
     def effects_summary(self) -> pd.DataFrame:
         """Return a posterior summary of labeled coefficients and defined parameters.
@@ -1079,6 +1157,7 @@ class PathModel:
             idata,
             scaling_factors=self._scaling_factors,
             data=self._data,
+            sign_anchors=self._sign_anchors,
         )
 
     def standardized(self) -> pd.DataFrame:
@@ -1086,6 +1165,9 @@ class PathModel:
 
         Each coefficient is standardized as ``coef * sd(X) / sd(Y)``,
         giving the expected change in Y (in SD units) per SD change in X.
+        In a measurement model (``=~``), ``sd(X)`` and ``sd(Y)`` are the
+        model-implied SDs of every variable, factors included, so the
+        result is lavaan's ``std.all`` (see :meth:`parameter_table`).
         ``coef`` is the business-unit coefficient reported by
         ``effects_summary()``. ``sd(X)`` and ``sd(Y)`` are the observed
         marginal SDs of the data passed to ``model()``, including on a
@@ -1104,6 +1186,8 @@ class PathModel:
             ``.fit()``.
         """
         idata = self._require_fitted("standardized")
+        if self._graph_info.latent_factors and _has_labeled_terms(self._spec):
+            return self._sem_fit("standardized").standardized()
         if not _has_labeled_terms(self._spec):
             warnings.warn(
                 "No labeled coefficients in the spec. "
@@ -1121,6 +1205,383 @@ class PathModel:
             latent=self._latent,
             families=self._families,
             scaling_factors=self._scaling_factors,
+            sign_anchors=self._sign_anchors,
+        )
+
+    def _sem_fit(self, method_name: str) -> sr.SEMFit:
+        """The fitted linear Gaussian measurement model, for its NumPy queries."""
+        idata = self._require_fitted(method_name)
+        if not self._graph_info.latent_factors:
+            raise ValueError(
+                f"{method_name}() summarises measurement models (=~), and this "
+                "model has no factor. Use summary() or effects_summary() for a "
+                "path model."
+            )
+        sr.check_linear_gaussian(
+            self._spec, self._graph_info, self._families, method_name
+        )
+        return self._sem_fit_of(idata)
+
+    def _sem_fit_of(self, idata: xr.DataTree) -> sr.SEMFit:
+        assert self._data is not None
+        return sr.SEMFit.from_idata(
+            self._spec, self._graph_info, self._families, self._data, idata
+        )
+
+    def _sem_rows(self, idata: xr.DataTree) -> list[Any]:
+        return self._sem_fit_of(idata).rows
+
+    def parameter_table(self, hdi_prob: float = 0.94) -> pd.DataFrame:
+        """Return every reported parameter of a measurement model, as lavaan does.
+
+        The rows follow lavaan's ``parameterEstimates()``: loadings
+        (``=~``), regressions (``~``), covariances and variances (``~~``),
+        intercepts (``~1``) and defined parameters (``:=``). Values are on the
+        reported scale whichever formulation was fitted: a marker loading is
+        1 and its factor's variance is free, while under
+        ``identification="std_lv"`` the factor variance is 1. Variances of
+        indicators and endogenous factors are residual (disturbance)
+        variances, including the part shared through ``~~`` pairs.
+
+        Parameters
+        ----------
+        hdi_prob : float, default 0.94
+            Mass of the highest-density interval.
+
+        Returns
+        -------
+        pd.DataFrame
+            One row per parameter with columns ``section``, ``lhs``, ``op``,
+            ``rhs``, ``label``, ``fixed``, ``residual``, ``mean``, ``sd``,
+            ``hdi_low``, ``hdi_high``, ``std_all``, ``r_hat`` and
+            ``ess_bulk``. ``std_all`` is the posterior mean of lavaan's
+            completely standardised value: a coefficient times
+            ``sd(rhs) / sd(lhs)`` (``sd(factor) / sd(indicator)`` for a
+            loading), a covariance divided by both SDs, and a variance
+            divided by the total variance, with model-implied SDs. ``sd``,
+            the interval and the diagnostics are ``NaN`` on fixed rows.
+
+        Raises
+        ------
+        RuntimeError
+            If the model was not fitted.
+        ValueError
+            If the model has no ``=~`` statement.
+        NotImplementedError
+            If an equation is nonlinear or a variable is non-Gaussian.
+        """
+        rows = self._sem_fit("parameter_table").rows
+        return sr.parameter_frame(rows, hdi_prob=hdi_prob)
+
+    def fit_measures(
+        self,
+        *,
+        p_d: float | None = None,
+        random_seed: int | np.random.Generator | None = None,
+    ) -> FitMeasures:
+        """Posterior fit measures of a measurement model.
+
+        Each posterior draw implies a mean and covariance of the observed
+        variables (with the exogenous covariates at their sample moments,
+        lavaan's ``fixed.x``). From those this computes, per draw:
+
+        - ``chi2``: lavaan's ML test statistic ``N * F_ML`` against the
+          saturated model;
+        - ``chi2_rep``: the same statistic for a dataset replicated from the
+          draw, so ``ppp`` (the share of draws with ``chi2_rep >= chi2``) is
+          the posterior predictive p-value of blavaan;
+        - ``srmr``: Bentler's standardised root mean square residual of the
+          covariances;
+        - ``crmr``: the correlation root mean square residual, which leaves
+          out the variances;
+        - ``brmsea``: the Bayesian RMSEA of Hoofs et al. (2018),
+          ``sqrt(max(0, chi2 - p*) / ((p* - p_D) N))``.
+
+        Every draw's SRMR and CRMR also counts the distance of that draw from
+        the posterior centre, so their posterior means exceed lavaan's ML
+        values, more so in small samples. ``srmr_mean`` and ``crmr_mean``
+        average the residuals over draws first, so they compare with
+        lavaan's values and separate competing models more clearly.
+        ``sem_report()`` shows ``crmr_mean``, which is not affected by
+        uncertainty in the variances.
+
+        Parameters
+        ----------
+        p_d : float, optional
+            Effective number of parameters for the BRMSEA. Defaults to the
+            free-parameter count; blavaan uses the LOO estimate instead.
+        random_seed : int or Generator, optional
+            Seed for the replicated datasets.
+
+        Returns
+        -------
+        FitMeasures
+            Per-draw measures with ``ppp``, ``df`` and ``summary()``.
+
+        Raises
+        ------
+        RuntimeError
+            If the model was not fitted.
+        ValueError
+            If the model has no ``=~`` statement.
+        NotImplementedError
+            If an equation is nonlinear, a variable is non-Gaussian, or the
+            data have missing values.
+        """
+        sem = self._sem_fit("fit_measures")
+        return sem.fit_measures(p_d=p_d, random_seed=random_seed)
+
+    def implied_moments(self) -> xr.Dataset:
+        """Model-implied mean and covariance of the observed variables, per draw.
+
+        Covariates (exogenous observed variables) are included at their
+        sample moments, as lavaan's ``fitted()`` reports them.
+
+        Returns
+        -------
+        xr.Dataset
+            ``mean`` with dims ``(chain, draw, variable)`` and ``cov`` with
+            dims ``(chain, draw, variable, variable_)``.
+
+        Raises
+        ------
+        RuntimeError
+            If the model was not fitted.
+        ValueError
+            If the model has no ``=~`` statement.
+        NotImplementedError
+            If an equation is nonlinear or a variable is non-Gaussian.
+        """
+        return self._sem_fit("implied_moments").implied_moments()
+
+    def residual_correlations(
+        self, kind: Literal["mean", "draws"] = "mean"
+    ) -> pd.DataFrame | xr.DataArray:
+        """Observed minus model-implied correlations of the observed variables.
+
+        Each entry is a sample correlation minus the correlation the model
+        implies, as lavaan's ``lavResiduals()`` reports them. A large
+        positive entry means the model under-predicts how strongly two
+        variables move together, a common sign of a missing loading or
+        residual covariance. The root mean square of the off-diagonal
+        entries of the ``"mean"`` matrix is ``fit_measures().crmr_mean``.
+
+        Parameters
+        ----------
+        kind : {"mean", "draws"}, default "mean"
+            ``"mean"`` averages the residuals over the posterior draws.
+            ``"draws"`` returns the residuals of every draw.
+
+        Returns
+        -------
+        pd.DataFrame or xr.DataArray
+            For ``"mean"``, a square frame indexed by variable. For
+            ``"draws"``, an array with dims ``(chain, draw, variable,
+            variable_)``.
+
+        Raises
+        ------
+        RuntimeError
+            If the model was not fitted.
+        ValueError
+            If the model has no ``=~`` statement, or *kind* is unknown.
+        NotImplementedError
+            If an equation is nonlinear, a variable is non-Gaussian, or the
+            data have missing values.
+        """
+        sr.check_kind(kind, ("mean", "draws"), sr.RESIDUAL_KINDS)
+        return self._sem_fit("residual_correlations").residual_correlations(kind)
+
+    def total_effects(self) -> xr.DataArray:
+        """Total effect of every variable on every endogenous variable and factor.
+
+        The total effect sums every directed path: ``(I - B)^-1 - I`` among
+        the variables, where ``B`` holds loadings and structural paths, and
+        ``(I - B)^-1 Gamma`` for an exogenous covariate. It equals the
+        average treatment effect of a unit shift, as :meth:`ate` estimates
+        by simulation.
+
+        Returns
+        -------
+        xr.DataArray
+            Dims ``(chain, draw, outcome, cause)``.
+
+        Raises
+        ------
+        RuntimeError
+            If the model was not fitted.
+        ValueError
+            If the model has no ``=~`` statement.
+        NotImplementedError
+            If an equation is nonlinear or a variable is non-Gaussian.
+        """
+        return self._sem_fit("total_effects").total_effects()
+
+    def lisrel_matrices(self, *, add_to_posterior: bool = False) -> xr.Dataset:
+        """Reported-scale model matrices per draw, in LISREL and RAM form.
+
+        The LISREL blocks are the textbook matrices of a measurement model,
+        so ``sem_Lambda (I - sem_B)^-1 sem_Psi (I - sem_B)^-T sem_Lambda^T +
+        sem_Theta`` is the implied covariance of the observed variables when
+        the model has no covariates and no path between observed variables.
+        Paths that LISREL has no block for, such as an observed mediator,
+        are in the full RAM matrices ``sem_A`` and ``sem_S``. Values are on
+        the reported scale (a marker loading is 1), whichever formulation
+        was fitted.
+
+        Parameters
+        ----------
+        add_to_posterior : bool, default False
+            Also store the matrices in the posterior group, where they behave
+            like Deterministics: ``az.summary()``, trace plots and saved
+            results include them. Calling it again replaces them.
+
+        Returns
+        -------
+        xr.Dataset
+            ``sem_Lambda`` (observed by latent) loadings and other effects of
+            latent variables on observed ones; ``sem_B`` (latent by latent)
+            paths among latent variables; ``sem_Psi`` (latent by latent)
+            factor (co)variances and disturbance variances; ``sem_Theta``
+            (observed by observed) residual (co)variances; ``sem_nu``
+            intercepts of the observed variables; ``sem_Gamma`` (variable by
+            covariate) effects of exogenous covariates, when there are any;
+            ``sem_A`` and ``sem_S`` the full RAM matrices. Every variable has
+            leading ``(chain, draw)`` dims; entry ``[i, j]`` of ``sem_A``,
+            ``sem_B`` and ``sem_Lambda`` is the effect of ``j`` on ``i``.
+
+        Raises
+        ------
+        RuntimeError
+            If the model was not fitted.
+        ValueError
+            If the model has no ``=~`` statement.
+        NotImplementedError
+            If an equation is nonlinear or a variable is non-Gaussian.
+        """
+        matrices = self._sem_fit("lisrel_matrices").lisrel_matrices()
+        if add_to_posterior:
+            idata = self._require_fitted("lisrel_matrices")
+            post = idata["posterior"].to_dataset()
+            idata["posterior"] = xr.DataTree(
+                post.drop_vars(list(matrices.data_vars), errors="ignore").merge(
+                    matrices
+                )
+            )
+        return matrices
+
+    def factor_scores(
+        self,
+        kind: Literal["eap", "draws"] = "eap",
+        *,
+        random_seed: int | np.random.Generator | None = None,
+    ) -> pd.DataFrame | xr.DataArray:
+        """Scores of every factor for every row of the data.
+
+        Given a draw of the parameters, a row's factors are normal with the
+        regression-method mean ``mu_eta + Cov(eta, y) Var(y)^-1 (y - mu_y)``
+        and a covariance shared by all rows. This uses that closed form for
+        either formulation.
+
+        Parameters
+        ----------
+        kind : {"eap", "draws"}, default "eap"
+            ``"eap"`` returns the posterior mean score (the expected a
+            posteriori estimate). ``"draws"`` returns one sampled score per
+            posterior draw, carrying both parameter and score uncertainty.
+        random_seed : int or Generator, optional
+            Seed for ``kind="draws"``.
+
+        Returns
+        -------
+        pd.DataFrame or xr.DataArray
+            For ``"eap"``, a frame with one column per factor and one row per
+            data row. For ``"draws"``, an array with dims
+            ``(chain, draw, obs, factor)``.
+
+        Raises
+        ------
+        RuntimeError
+            If the model was not fitted.
+        ValueError
+            If the model has no ``=~`` statement, or *kind* is unknown.
+        NotImplementedError
+            If an equation is nonlinear, a variable is non-Gaussian, or the
+            data have missing values.
+        """
+        sr.check_kind(kind, ("eap", "draws"), sr.SCORE_KINDS)
+        sem = self._sem_fit("factor_scores")
+        return sem.factor_scores(kind, random_seed)
+
+    def sem_report(
+        self,
+        hdi_prob: float = 0.94,
+        *,
+        decimals: int = 3,
+        diagnostics: bool = True,
+        fit: bool = True,
+        loo: bool = True,
+        random_seed: int | np.random.Generator | None = None,
+    ) -> SEMReport:
+        """A publication-style table of a fitted measurement model.
+
+        The header gives the sample size, the free-parameter count, the
+        formulation and identification, the sampler diagnostics (largest
+        r-hat and smallest bulk ESS over the reported parameters, and the
+        divergences) and the fit measures (:meth:`fit_measures`, and the
+        LOO ELPD of the marginal likelihood). The table has one section per
+        kind of parameter, as lavaan's ``summary()``.
+
+        Parameters
+        ----------
+        hdi_prob : float, default 0.94
+            Mass of the highest-density intervals.
+        decimals : int, default 3
+            Decimal places of the estimates.
+        diagnostics : bool, default True
+            Show the r-hat and bulk-ESS columns.
+        fit : bool, default True
+            Compute the fit measures for the header. They replicate one
+            dataset per draw, which takes a few seconds on large posteriors.
+        loo : bool, default True
+            Add the LOO ELPD of the marginal likelihood to the header. It is
+            left out for ``formulation="conditional"``, whose pointwise
+            likelihood conditions on sampled factor scores and so does not
+            score prediction of new rows.
+        random_seed : int or Generator, optional
+            Seed for the fit measures' replicated datasets.
+
+        Returns
+        -------
+        SEMReport
+            Print it, show it in a notebook, or export it with
+            ``to_latex()``, ``to_markdown()``, ``to_html()`` or
+            ``to_frame()``.
+
+        Raises
+        ------
+        RuntimeError
+            If the model was not fitted.
+        ValueError
+            If the model has no ``=~`` statement.
+        NotImplementedError
+            If an equation is nonlinear, a variable is non-Gaussian, or (with
+            ``fit=True``) the data have missing values.
+        """
+        sem = self._sem_fit("sem_report")
+        assert self._measurement is not None
+        return build_sem_report(
+            sem,
+            self._require_fitted("sem_report"),
+            formulation=str(self._formulation),
+            identification=self._measurement.identification,
+            unit_factors=self._measurement.unit_factors,
+            hdi_prob=hdi_prob,
+            decimals=decimals,
+            diagnostics=diagnostics,
+            fit_measures=fit,
+            loo=loo,
+            random_seed=random_seed,
         )
 
     def effect(self, path: str) -> EffectResult:
@@ -1164,6 +1625,7 @@ class PathModel:
             families=self._families,
             scaling_factors=self._scaling_factors,
             data=self._data,
+            sign_anchors=self._sign_anchors,
         )
 
     def fit(
@@ -1894,12 +2356,15 @@ class PathModel:
         """
         assert self._gen_model is not None
         assert self._data is not None
+        observed_groups = any(
+            group - self._latent for group in self._graph_info.joint_residual_groups
+        )
         scan = getattr(self._gen_model, "_pathmc_panel_scan", None)
         if scan is not None:
             if scan.gaussian_states or not scan.sparse_outcomes:
                 return self._gen_model
         elif not (
-            self._graph_info.residual_blocks
+            observed_groups
             or bool(getattr(self._gen_model, "_pathmc_sparse_outcomes", ()))
         ):
             return self._gen_model
@@ -2133,6 +2598,7 @@ class PathModel:
             Verdict (``.falsified``, ``.falsifiable``), permutation
             p-values, per-test local violations, and a ``.plot()`` helper.
         """
+        self._reject_measurement_model("falsify")
         self._require_data("falsify")
         assert self._data is not None
         return _falsify_graph(
@@ -2273,6 +2739,7 @@ class PathModel:
         NotImplementedError
             If the model is a panel model (not yet supported).
         """
+        self._reject_measurement_model("refute_placebo")
         self._require_fitted("refute_placebo")
         return _refute_placebo(
             self,
@@ -2711,6 +3178,7 @@ class PathModel:
             If the model includes a panel, latent variables, transforms,
             lags, or basis terms.
         """
+        self._reject_measurement_model("counterfactual")
         idata = self._require_fitted("counterfactual")
         if self._panel_info is not None:
             raise NotImplementedError(
@@ -3075,6 +3543,7 @@ class PathModel:
         ValueError
             If the ranges are invalid or ``n_grid < 2``.
         """
+        self._reject_measurement_model("sensitivity")
         self._require_fitted("sensitivity")
 
         all_vars = self._graph_info.exogenous | self._graph_info.endogenous
@@ -3395,6 +3864,8 @@ def model(
     scaling: Scaling | ScalingFactors | None = None,
     *,
     initial: Mapping[str, Any] | None = None,
+    identification: str = "marker",
+    formulation: str | None = None,
     _initial_internal: Mapping[str, np.ndarray] | None = None,
     **kwargs: Any,
 ) -> PathModel:
@@ -3482,6 +3953,23 @@ def model(
         ``init_{variable}`` prior. The normalized model-unit record is
         :attr:`PathModel.initial_baseline`.
 
+    identification : {"marker", "std_lv"}
+        How a measurement model (``=~``) fixes each factor's scale.
+        ``"marker"`` (default, lavaan's ``sem()``) fixes the first loading of
+        each factor at 1; write ``NA*y1`` to free it. ``"std_lv"`` frees
+        every loading and fixes factor variances at 1; a loading may then be
+        fixed only at 0, and a non-zero fixed loading raises
+        ``NotImplementedError``. Ignored for models without ``=~``.
+    formulation : {"marginal", "conditional"} | None
+        Likelihood of a measurement model (``=~``). ``"marginal"`` (default)
+        integrates the factors out and fits one multivariate normal per row,
+        as lavaan and blavaan do; it needs a linear Gaussian model with
+        complete rows. ``"conditional"`` samples a score for every factor and
+        row, which allows missing values and any term the compiler supports.
+        Both create the same named parameters, and ``do()`` and
+        ``simulate()`` use the conditional generative model either way. Only
+        valid for models with ``=~``.
+
     _initial_internal
         Private. Refit passes already-normalized model-unit arrays when
         the working frame is already scaled. Do not combine with
@@ -3519,6 +4007,26 @@ def model(
     spec = parse_spec(spec_string)
     _reject_within_block_directed_edges(spec, caller="model")
     latent_set = set(latent) if latent is not None else set()
+    _check_identification(identification)
+    if formulation is not None:
+        check_formulation(formulation)
+        if not spec.measurements:
+            raise ValueError(
+                "formulation= applies to measurement models only, and this "
+                "specification has no '=~' statement. Omit formulation=."
+            )
+    measurement: ResolvedMeasurement | None = None
+    if spec.measurements:
+        formulation = formulation or "marginal"
+        measurement, families = prepare_measurement_model(
+            spec,
+            families,
+            panel=panel,
+            pooling=pooling,
+            scaling=scaling,
+            identification=identification,
+        )
+        spec = measurement.spec
 
     nw_data = nw.from_native(data, eager_only=True) if data is not None else None
     categorical_vars: set[str] = set()
@@ -3526,7 +4034,15 @@ def model(
         from pathmc.categorical import fit_categorical_terms
 
         categorical_vars = fit_categorical_terms(spec, nw_data)
-    graph_info = build_graph(spec, latent=latent_set)
+    graph_info = build_graph(spec, latent=latent_set, identification=identification)
+    latent_set |= graph_info.latent_factors
+    if nw_data is not None:
+        clashes = sorted(graph_info.latent_factors & set(nw_data.columns))
+        if clashes:
+            raise ValueError(
+                f"Factor(s) {clashes} are also data columns, but a factor is "
+                "unobserved. Rename the factor or drop the column."
+            )
 
     has_lag_terms = any(
         term.lag_of is not None for reg in spec.regressions for term in reg.terms
@@ -3633,7 +4149,9 @@ def model(
         scaling_factors=scaling_factors,
         initial_internal=compiled_initial,
         initial_explicit=initial is not None or _initial_internal is not None,
+        formulation=formulation,
     )
+    path_model._measurement = measurement
     path_model._construction = {
         "spec_string": spec_string,
         "families": families,
@@ -3642,6 +4160,8 @@ def model(
         "latent": latent,
         "scaling": scaling,
         "initial": initial,
+        "identification": identification,
+        "formulation": formulation,
         # Recorded for completeness only. _refit_permuted intentionally
         # rebuilds with the current merged self._priors (not this original
         # arg) so priors changed via set_priors() are honored on refit.
@@ -3690,7 +4210,26 @@ def _public_param_name(gen_model: pm.Model, name: str) -> str:
     for centered, (offset_name, _, _) in _noncentered_mapping(gen_model).items():
         if name == offset_name:
             return centered
+    layout = getattr(gen_model, "_pathmc_scale_layout", None)
+    if layout is not None:
+        return layout.reported_names().get(name, name)
     return name
+
+
+def _realize_factor_scales(
+    gen_model: pm.Model, params: dict[str, Any]
+) -> dict[str, Any]:
+    """Turn reported measurement-model parameters into the raw ones sampled.
+
+    ``simulate()`` takes reported loadings, factor SDs and correlations; the
+    model samples them on the unit-factor scale (:mod:`pathmc.factor_scale`).
+    """
+    from pathmc.factor_scale import raw_params
+
+    layout = getattr(gen_model, "_pathmc_scale_layout", None)
+    if layout is None:
+        return params
+    return raw_params(params, layout)
 
 
 def _realize_noncentered_params(
@@ -3744,6 +4283,8 @@ def simulate(
     pooling: str | dict | None = None,
     scaling: Scaling | ScalingFactors | None = None,
     random_seed: int | np.random.Generator | None = None,
+    *,
+    identification: str = "marker",
 ) -> IntoFrameT:
     """Simulate data from a pathmc model with known parameter values.
 
@@ -3884,6 +4425,17 @@ def simulate(
     ['X', 'Y']
     """
     spec = parse_spec(spec_string)
+    _check_identification(identification)
+    if spec.measurements:
+        measurement, families = prepare_measurement_model(
+            spec,
+            families,
+            panel=panel,
+            pooling=pooling,
+            scaling=scaling,
+            identification=identification,
+        )
+        spec = measurement.spec
     latent_set = set(latent) if latent else set()
     endogenous_lhs = [reg.lhs for reg in spec.regressions]
     endo_set = set(endogenous_lhs)
@@ -3894,7 +4446,8 @@ def simulate(
     from pathmc.categorical import fit_categorical_terms
 
     categorical_vars = fit_categorical_terms(spec, nw_data)
-    graph_info = build_graph(spec, latent=latent_set)
+    graph_info = build_graph(spec, latent=latent_set, identification=identification)
+    latent_set |= graph_info.latent_factors
 
     panel_info: PanelInfo | None = None
     if panel is not None:
@@ -4006,6 +4559,7 @@ def simulate(
         all_rv_names - endo_rv_names - innovation_rv_names - block_joint_rvs
     )
 
+    params = _realize_factor_scales(gen_model, params)
     params, singular_values = _realize_noncentered_params(gen_model, params)
 
     missing = param_rv_names - set(params.keys())
@@ -4156,8 +4710,18 @@ def simulate(
         if v in latent_set and v not in endo_rv_names and f"mu_{v}" in det_names
     ]
 
+    # Exogenous factors are drawn too, so simulate-and-recover can compare
+    # factor scores with the truth.
+    exogenous_factors = [
+        v
+        for v in graph_info.topological_order
+        if v in graph_info.latent_factors and v in graph_info.exogenous
+    ]
+    latent_det_vars += exogenous_factors
     vars_to_draw = [fixed_model[var] for var in endo_order]
-    latent_det_tensors = [fixed_model[f"mu_{v}"] for v in latent_det_vars]
+    latent_det_tensors = [
+        fixed_model[v if v in exogenous_factors else f"mu_{v}"] for v in latent_det_vars
+    ]
 
     all_to_draw = vars_to_draw + latent_det_tensors
     drawn = pm.draw(all_to_draw, random_seed=random_seed)
@@ -4191,6 +4755,8 @@ def simulate_params_template(
     families: dict[str, str] | None = None,
     latent: list[str] | set[str] | None = None,
     scaling: Scaling | ScalingFactors | None = None,
+    *,
+    identification: str = "marker",
 ) -> dict[str, Any]:
     """List every parameter ``simulate()`` requires for a specification.
 
@@ -4285,6 +4851,17 @@ def simulate_params_template(
     {'kind': 'vector', 'shape': (3,), 'dtype': 'float64'}
     """
     spec = parse_spec(spec_string)
+    _check_identification(identification)
+    if spec.measurements:
+        measurement, families = prepare_measurement_model(
+            spec,
+            families,
+            panel=panel,
+            pooling=pooling,
+            scaling=scaling,
+            identification=identification,
+        )
+        spec = measurement.spec
     _reject_within_block_directed_edges(spec, caller="simulate_params_template")
     validate_scaling_config(scaling)
     latent_set = set(latent) if latent else set()
@@ -4293,7 +4870,8 @@ def simulate_params_template(
     from pathmc.categorical import fit_categorical_terms
 
     fit_categorical_terms(spec, nw_data)
-    graph_info = build_graph(spec, latent=latent_set)
+    graph_info = build_graph(spec, latent=latent_set, identification=identification)
+    latent_set |= graph_info.latent_factors
 
     has_lag_terms = any(
         term.lag_of is not None for reg in spec.regressions for term in reg.terms
@@ -4381,4 +4959,12 @@ def simulate_params_template(
         _record(rv.name, rv)
     for centered in mapping:
         _record(centered, gen_model[centered])
+    layout = getattr(gen_model, "_pathmc_scale_layout", None)
+    if layout is not None:
+        # Measurement models sample raw, unit-factor-scale parameters; the
+        # template lists the reported ones simulate() takes instead.
+        for raw_name, reported in layout.reported_names().items():
+            template.pop(raw_name, None)
+            node = gen_model[reported if reported in gen_model.named_vars else raw_name]
+            _record(reported, node)
     return template

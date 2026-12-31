@@ -57,9 +57,17 @@ import pymc as pm
 
 from pathmc._warnings import _user_stacklevel
 from pathmc.graph import GraphInfo, has_time_carrying_transform
+from pathmc.factor_scale import RAW_SUFFIX, FactorScales, ScaleLayout
+from pathmc.measurement import (
+    factor_anchors,
+    rescaled_equations,
+    sign_anchors,
+    unit_variance_factors,
+)
 from pathmc.panel import PanelInfo
 from pathmc.parse import CategoricalCall, Regression, Spec, Term, TransformCall
 from pathmc.policy import _POLICY_REQUIRES_SCAN, policy_scan_slots
+from pathmc.residuals import LKJResidual, SharedCauseResidual
 from pathmc.transforms import get_transform
 
 __all__: list[str] = []
@@ -156,7 +164,9 @@ class PredictorSlot:
 
     name: str
     coeff_type: Literal["free", "fixed", "basis", "categorical"]
-    coeff_value: float | None = None
+    # A fixed slot's coefficient: a number, or a dedicated RV such as a
+    # measurement model's positive sign-anchor loading.
+    coeff_value: Any | None = None
     kind: Literal[
         "intercept",
         "plain",
@@ -767,6 +777,11 @@ def compile_to_pymc(
     unit_idx: np.ndarray | None = None
 
     reg_by_lhs = {r.lhs: r for r in spec.regressions}
+    anchors = sign_anchors(spec) if spec.measurements else {}
+    flat_excluded = {
+        lhs: pooled_by_lhs.get(lhs, set()) | anchors.get(lhs, set())
+        for lhs in reg_by_lhs
+    }
 
     coords: dict[str, Any] = {}
     for reg in spec.regressions:
@@ -774,7 +789,7 @@ def compile_to_pymc(
             reg,
             pooling=pooling,
             panel_info=panel_info,
-            exclude_variables=pooled_by_lhs.get(reg.lhs, ()),
+            exclude_variables=flat_excluded[reg.lhs],
         )
         if free_cols:
             coords[f"{reg.lhs}_predictors"] = free_cols
@@ -792,6 +807,9 @@ def compile_to_pymc(
                 coords[f"{reg.lhs}_{term.variable}_levels"] = [
                     str(level) for level in coefficient_levels(term.categorical)
                 ]
+
+    if graph_info.residual_pairs:
+        coords["rescov_pairs"] = [f"{a} ~~ {b}" for a, b in graph_info.residual_pairs]
 
     needs_unit_coord = bool(coef_entries) or none_transform_flag or bool(slope_vars)
     if (has_random_intercepts or needs_unit_coord) and panel_info is not None:
@@ -953,16 +971,47 @@ def compile_to_pymc(
         # data column, and a discrete parent is not left on the link scale.
         structural_means: dict[str, Any] = {}
 
+        endogenous_names = set(reg_by_lhs)
+        block_joint_rvs: set[str] = set()
+        unit_factors = unit_variance_factors(spec) if spec.measurements else set()
+        _reject_unit_variance_pairs(graph_info, unit_factors)
+        scales = (
+            FactorScales(factor_anchors(spec), priors) if spec.measurements else None
+        )
+        rescaled = rescaled_equations(spec) if spec.measurements else set()
+        structures: list[Any] = [LKJResidual()] * len(blocks)
+        latent_blocks: set[int] = set()
+        shared_cause: SharedCauseResidual | None = None
+        if graph_info.residual_pairs:
+            shared_cause = emit_shared_cause(graph_info.residual_pairs, priors, scales)
+            for pair_block in graph_info.pair_blocks:
+                if pair_block & latent:
+                    latent_blocks.add(len(blocks))
+                structures.append(shared_cause)
+                blocks.append(pair_block)
+        # Latent blocks are always free joints; only observed members may be
+        # read from data columns by estimation means.
+        block_vars = set().union(*blocks) if blocks else set()
+        observed_block_vars = block_vars - latent
+        factor_rvs: dict[str, Any] = {}
+        if scales is not None:
+            _bind_sign_anchors(mu_specs, anchors, scales)
+            scales.emit_reported_scales()
+            factor_rvs, factor_joints = _emit_exogenous_factors(
+                graph_info, scales, len(data)
+            )
+            block_joint_rvs |= factor_joints
+        endogenous_rvs.update(factor_rvs)
+        structural_means.update(factor_rvs)
+
         var_to_block_idx: dict[str, int] = {}
         for idx, block in enumerate(blocks):
             for v in block:
                 var_to_block_idx[v] = idx
-        block_joint_rvs: set[str] = set()
         residual_joints: dict[int, Any] = {}
         member_likelihood_mu: dict[int, dict[str, Any]] = {
             i: {} for i in range(len(blocks))
         }
-        endogenous_names = set(reg_by_lhs)
 
         for var in graph_info.topological_order:
             if var not in reg_by_lhs:
@@ -989,12 +1038,15 @@ def compile_to_pymc(
                     priors,
                     categorical_bases,
                     categorical_coefficients,
-                    block_vars,
+                    observed_block_vars,
                     sparse_data,
                     residual_joints.get(bidx),
-                    generative=generative,
+                    generative=generative or bidx in latent_blocks,
                     prior_predictive=prior_predictive,
                     endogenous_names=endogenous_names,
+                    structure=structures[bidx],
+                    scales=scales,
+                    rescaled=rescaled,
                 )
                 if joint is not None:
                     residual_joints[bidx] = joint
@@ -1008,13 +1060,12 @@ def compile_to_pymc(
                 reg,
                 pooling=pooling,
                 panel_info=panel_info,
-                exclude_variables=pooled_by_lhs.get(var, ()),
+                exclude_variables=flat_excluded[var],
             )
 
             beta = None
             if free_cols:
-                beta_prior = _ensure_dims(priors[f"beta_{var}"], f"{var}_predictors")
-                beta = beta_prior.create_variable(f"beta_{var}")
+                beta = _create_beta(var, free_cols, priors, scales, rescaled)
 
             resolver_gen = _make_cross_sectional_resolver(
                 data,
@@ -1027,7 +1078,7 @@ def compile_to_pymc(
                 priors=priors,
                 basis_states=basis_states,
                 basis_data_vars=basis_data_vars,
-                block_vars=block_vars,
+                block_vars=observed_block_vars,
                 prefer_observed_block_members=False,
                 categorical_bases=categorical_bases,
                 categorical_coefficients=categorical_coefficients,
@@ -1035,7 +1086,7 @@ def compile_to_pymc(
             mu_gen = build_mu(mu_specs[var], resolver_gen, beta, pt.zeros(len(data)))
 
             observed_block_parents = not generative and _references_block_members(
-                mu_specs[var], block_vars
+                mu_specs[var], observed_block_vars
             )
             if observed_block_parents:
                 resolver_est = _make_cross_sectional_resolver(
@@ -1049,7 +1100,7 @@ def compile_to_pymc(
                     priors=priors,
                     basis_states=basis_states,
                     basis_data_vars=basis_data_vars,
-                    block_vars=block_vars,
+                    block_vars=observed_block_vars,
                     prefer_observed_block_members=True,
                     categorical_bases=categorical_bases,
                     categorical_coefficients=categorical_coefficients,
@@ -1097,7 +1148,8 @@ def compile_to_pymc(
             else:
                 structural_means[var] = mu_det
 
-            if var in latent and family != "latent_normal":
+            is_factor = scales is not None and var in scales.latent_factors
+            if var in latent and family != "latent_normal" and not is_factor:
                 if observed_block_parents:
                     # Descendants read this measured-block expression. Keep its
                     # identity for interventions without claiming a PyMC name.
@@ -1105,13 +1157,27 @@ def compile_to_pymc(
                 else:
                     mu_est = mu_det
 
-            rv = _emit_free_rv(var, mu_est, family, latent, sparse_data, priors)
+            if scales is not None and is_factor:
+                # The unit-variance disturbance is the free RV; the factor is
+                # its mean plus the disturbance on the reported scale.
+                disturbance = pm.Normal(f"{var}_z", mu=0.0, sigma=1.0, shape=len(data))
+                block_joint_rvs.add(f"{var}_z")
+                rv = pm.Deterministic(var, mu_est + scales.scale(var) * disturbance)
+            else:
+                rv = _emit_free_rv(var, mu_est, family, latent, sparse_data, priors)
             if family in ("bernoulli", "poisson", "negbinomial"):
                 endogenous_rvs[var] = pt.cast(rv, "float64")
             else:
                 endogenous_rvs[var] = rv
 
+        if shared_cause is not None:
+            emit_rescov_corr(shared_cause, scales)
+
     pymc_model._pathmc_block_joint_rvs = block_joint_rvs
+    if scales is not None:
+        pymc_model._pathmc_scale_layout = scale_layout(
+            scales, rescaled, pymc_model.coords, graph_info
+        )
     pymc_model._pathmc_categorical_vars = categorical_source_vars
     pymc_model._pathmc_sparse_outcomes = tuple(sparse_data)
     pymc_model._pathmc_unconditioned_outcomes = generative
@@ -1894,6 +1960,9 @@ def _compile_block_member(
     generative: bool,
     prior_predictive: bool,
     endogenous_names: set[str],
+    structure: Any | None = None,
+    scales: FactorScales | None = None,
+    rescaled: set[str] | None = None,
 ) -> tuple[Any | None, str | None]:
     """Compile one residual-block member after its endogenous parents exist.
 
@@ -1910,9 +1979,8 @@ def _compile_block_member(
     """
     import pytensor.tensor as pt
 
-    from pathmc.priors import _ensure_dims
-    from pathmc.residuals import LKJResidual
-
+    if structure is None:
+        structure = LKJResidual()
     missing = [
         name
         for name in _predictor_names_in_mu_spec(mu_specs[var])
@@ -1930,16 +1998,8 @@ def _compile_block_member(
     has_free = any(s.coeff_type == "free" for s in ms.slots)
     beta = None
     if has_free:
-        if priors and f"beta_{var}" in priors:
-            beta_prior = _ensure_dims(priors[f"beta_{var}"], f"{var}_predictors")
-            beta = beta_prior.create_variable(f"beta_{var}")
-        else:
-            beta = pm.Normal(
-                f"beta_{var}",
-                mu=0,
-                sigma=10,
-                dims=f"{var}_predictors",
-            )
+        cols = list(pm.modelcontext(None).coords[f"{var}_predictors"])
+        beta = _create_beta(var, cols, priors, scales, rescaled or set())
 
     def _mean(
         endogenous_map: dict[str, Any],
@@ -1971,10 +2031,12 @@ def _compile_block_member(
     if generative:
         if joint is None:
             zeros = {name: pt.zeros(len(data)) for name in block_sorted}
-            joint = LKJResidual().emit(block_sorted, zeros, {}, priors, observed=False)
+            joint = structure.emit(block_sorted, zeros, {}, priors, observed=False)
             created_name = str(joint.name)
-        realized = _mean(endogenous_rvs) + joint[:, block_sorted.index(var)]
-        endogenous_rvs[var] = pm.Deterministic(var, realized)
+        draw = joint[:, block_sorted.index(var)]
+        if scales is not None and var in scales.latent_factors:
+            draw = scales.scale(var) * draw
+        endogenous_rvs[var] = pm.Deterministic(var, _mean(endogenous_rvs) + draw)
     else:
         endogenous_rvs[var] = mu_det
         if prior_predictive:
@@ -1982,6 +2044,7 @@ def _compile_block_member(
         else:
             estimation_parents = dict(endogenous_rvs)
             predictors = _predictor_names_in_mu_spec(ms)
+            _reject_incomplete_parent_in_block(var, predictors, block, sparse_data)
             incomplete_block_parents = {
                 parent
                 for parent in predictors
@@ -1999,10 +2062,270 @@ def _compile_block_member(
             )
         if set(member_means) == block:
             data_dict = {name: data[name].to_numpy() for name in block_sorted}
-            LKJResidual().emit(
-                block_sorted, member_means, data_dict, priors, observed=True
-            )
+            structure.emit(block_sorted, member_means, data_dict, priors, observed=True)
     return joint, created_name
+
+
+def _reject_incomplete_parent_in_block(
+    var: str,
+    predictors: Collection[str],
+    block: set[str],
+    sparse_data: Mapping[str, Any],
+) -> None:
+    """Refuse a parent with missing values inside its child's ``~~`` group.
+
+    The group's joint density reads the realized parent, but a missing
+    parent value is imputed inside that same density, so the child's mean
+    cannot see it.
+    """
+    missing = sorted(p for p in predictors if p in block and p in sparse_data)
+    if not missing:
+        return
+    listed = ", ".join(f"'{p}'" for p in missing)
+    raise NotImplementedError(
+        f"'{var}' regresses on {listed} inside the same residual covariance "
+        f"(~~), and {listed} has missing values. The pair's joint density "
+        "would need the imputed value inside itself, which is not "
+        "implemented. Drop the rows where it is missing, or remove the "
+        "path or the ~~ statement."
+    )
+
+
+def _create_beta(
+    var: str,
+    cols: list[str],
+    priors: dict[str, Any] | None,
+    scales: FactorScales | None,
+    rescaled: set[str],
+) -> Any:
+    """Create ``beta_{var}``, sampled raw when the equation involves a factor.
+
+    A rescaled equation samples ``beta_{var}_raw`` on the unit-factor scale
+    and reports ``beta_{var}`` as a Deterministic; see
+    :mod:`pathmc.factor_scale`.
+    """
+    from pathmc.priors import _ensure_dims
+
+    dim = f"{var}_predictors"
+    if scales is None or var not in rescaled:
+        if priors and f"beta_{var}" in priors:
+            return _ensure_dims(priors[f"beta_{var}"], dim).create_variable(
+                f"beta_{var}"
+            )
+        return pm.Normal(f"beta_{var}", mu=0, sigma=10, dims=dim)
+    raw_name = f"beta_{var}{RAW_SUFFIX}"
+    if priors and raw_name in priors:
+        raw = _ensure_dims(priors[raw_name], dim).create_variable(raw_name)
+    else:
+        raw = pm.Normal(raw_name, mu=0, sigma=10, dims=dim)
+    variables = tuple(c if c in scales.latent_factors else None for c in cols)
+    return pm.Deterministic(
+        f"beta_{var}", raw * scales.multiplier(var, variables), dims=dim
+    )
+
+
+def emit_shared_cause(
+    pairs: list[tuple[str, str]],
+    priors: dict[str, Any] | None,
+    scales: FactorScales | None = None,
+) -> SharedCauseResidual:
+    """Create the shared-cause loadings for every measurement-model pair.
+
+    ``rescov_load_a`` is positive so that ``(a, b)`` and ``(-a, -b)`` do not
+    describe the same covariance twice. When a pair covaries factor
+    disturbances, the loadings are sampled raw (unit-variance factors) as
+    ``rescov_load_{a,b}_raw`` and reported rescaled.
+    """
+    from pathmc.priors import _ensure_dims
+
+    factors = scales.latent_factors if scales is not None else set()
+    raw = any({a, b} & factors for a, b in pairs)
+    suffix = RAW_SUFFIX if raw else ""
+    loads = []
+    for name, fallback in (
+        ("rescov_load_a", pm.HalfNormal),
+        ("rescov_load_b", pm.Normal),
+    ):
+        key = f"{name}{suffix}"
+        if priors and key in priors:
+            loads.append(_ensure_dims(priors[key], "rescov_pairs").create_variable(key))
+        else:
+            loads.append(fallback(key, sigma=1.0, dims="rescov_pairs"))
+    if raw:
+        assert scales is not None
+        mult_a, mult_b = scales.pair_multipliers(pairs)
+        pm.Deterministic("rescov_load_a", loads[0] * mult_a, dims="rescov_pairs")
+        pm.Deterministic("rescov_load_b", loads[1] * mult_b, dims="rescov_pairs")
+    return SharedCauseResidual(pairs, loads[0], loads[1], unit_members=factors)
+
+
+def emit_rescov_corr(
+    shared_cause: SharedCauseResidual, scales: FactorScales | None
+) -> None:
+    """Add ``rescov_corr``, each pair's residual correlation on the reported scale."""
+    import pytensor.tensor as pt
+
+    corr = shared_cause.correlations()
+    if scales is not None and any(
+        {a, b} & scales.latent_factors for a, b in shared_cause.pairs
+    ):
+        corr = corr * pt.stack([
+            scales.sign(a) * scales.sign(b) for a, b in shared_cause.pairs
+        ])
+    pm.Deterministic("rescov_corr", corr, dims="rescov_pairs")
+
+
+def factor_block_correlations(
+    graph_info: GraphInfo, scales: FactorScales
+) -> list[tuple[list[str], Any]]:
+    """Create the raw correlation of each block of covarying exogenous factors.
+
+    Each block gets an LKJ correlation, read from ``chol_{block}_raw`` (whose
+    own SDs are unused), and reports ``chol_{block}_corr`` with the factors'
+    signs. Shared by the conditional and the marginal compilers.
+
+    Returns
+    -------
+    list
+        ``(sorted members, raw correlation)`` for each block.
+    """
+    blocks: list[tuple[list[str], Any]] = []
+    for block in graph_info.factor_cov_blocks:
+        members = sorted(block)
+        name = f"chol_{'_'.join(members)}"
+        # The LKJCholeskyCov supplies only the correlation: its marginal is
+        # LKJ(eta) whatever the SD prior, so its own SDs are unused. They are
+        # held near 1 because the packed Cholesky lives on the covariance
+        # scale: a small SD squeezes the correlation's coordinates into a
+        # funnel, which caused most HS1939 divergences under HalfNormal(1).
+        # pm.LKJCorr would be direct, but pm.compute_log_likelihood fails on
+        # it in PyMC 6.3.2. A vector sd_dist (one SD prior per factor) makes
+        # nutpie's initial point fail with "cannot set WRITEABLE flag".
+        _, corr, _ = pm.LKJCholeskyCov(
+            f"{name}{RAW_SUFFIX}",
+            n=len(members),
+            eta=2.0,
+            sd_dist=pm.LogNormal.dist(mu=0.0, sigma=0.1),
+            compute_corr=True,
+        )
+        scales.reported_correlation(name, members, corr)
+        blocks.append((members, corr))
+    return blocks
+
+
+def _emit_exogenous_factors(
+    graph_info: GraphInfo,
+    scales: FactorScales,
+    n_rows: int,
+) -> tuple[dict[str, Any], set[str]]:
+    """Emit exogenous factors, one value per row, from unit-variance draws.
+
+    A lone factor ``F`` is ``c_F * F_z`` with ``F_z ~ Normal(0, 1)``;
+    covarying factors are slices of one ``{block}_joint`` with unit
+    variances and the raw block correlation. Each factor is a named
+    Deterministic so ``do()`` can replace it and indicators read it.
+
+    Returns the factor tensors and the names of the free RVs that carry
+    per-row draws (resampled by predictive queries, not parameters).
+    """
+    import pytensor.tensor as pt
+
+    blocks = factor_block_correlations(graph_info, scales)
+    grouped = {f for members, _ in blocks for f in members}
+    tensors: dict[str, Any] = {}
+    draws: set[str] = set()
+    for factor in sorted(graph_info.latent_factors & graph_info.exogenous):
+        if factor in grouped:
+            continue
+        z = pm.Normal(f"{factor}_z", mu=0.0, sigma=1.0, shape=n_rows)
+        draws.add(f"{factor}_z")
+        tensors[factor] = pm.Deterministic(factor, scales.scale(factor) * z)
+    for members, corr in blocks:
+        name = "_".join(members)
+        joint = pm.MvNormal(
+            f"{name}_joint",
+            mu=pt.zeros(len(members)),
+            chol=pt.linalg.cholesky(corr),
+            shape=(n_rows, len(members)),
+        )
+        draws.add(f"{name}_joint")
+        for i, factor in enumerate(members):
+            tensors[factor] = pm.Deterministic(
+                factor, scales.scale(factor) * joint[:, i]
+            )
+    return tensors, draws
+
+
+def _bind_sign_anchors(
+    mu_specs: dict[str, MuSpec],
+    anchors: dict[str, set[str]],
+    scales: FactorScales,
+) -> None:
+    """Read each unit-variance factor's anchor loading from ``lambda_marker_{f}``.
+
+    The slot leaves the flat ``beta`` vector and becomes a fixed-type slot
+    whose coefficient is the reported (positive) anchor loading, mirroring
+    how ``by_var`` pooled terms leave ``beta``.
+    """
+    for lhs, factors in anchors.items():
+        mu_spec = mu_specs[lhs]
+        mu_specs[lhs] = replace(
+            mu_spec,
+            slots=[
+                replace(
+                    slot,
+                    coeff_type="fixed",
+                    coeff_value=scales.reported_anchor(slot.name),
+                )
+                if slot.kind == "plain" and slot.name in factors
+                else slot
+                for slot in mu_spec.slots
+            ],
+        )
+
+
+def scale_layout(
+    scales: FactorScales,
+    rescaled: set[str],
+    coords: dict[str, Any],
+    graph_info: GraphInfo,
+) -> ScaleLayout:
+    """Record the raw-to-reported map so ``simulate()`` can invert it."""
+    columns = {
+        lhs: tuple(
+            c if c in scales.latent_factors else None
+            for c in coords[f"{lhs}_predictors"]
+        )
+        for lhs in sorted(rescaled)
+        if f"{lhs}_predictors" in coords
+    }
+    pairs = graph_info.residual_pairs
+    factor_pairs = any({a, b} & scales.latent_factors for a, b in pairs)
+    return ScaleLayout(
+        anchors=dict(scales.anchors),
+        columns=columns,
+        blocks=tuple(
+            f"chol_{'_'.join(sorted(block))}" for block in graph_info.factor_cov_blocks
+        ),
+        pairs=tuple(pairs) if factor_pairs else (),
+    )
+
+
+def _reject_unit_variance_pairs(graph_info: GraphInfo, unit_factors: set[str]) -> None:
+    """Raise for ``~~`` on a factor whose disturbance variance is fixed at 1.
+
+    The shared-cause parameterisation adds to each member's variance, so it
+    cannot keep a unit disturbance variance.
+    """
+    for a, b in graph_info.residual_pairs:
+        fixed = sorted({a, b} & unit_factors)
+        if fixed:
+            raise NotImplementedError(
+                f"'{a} ~~ {b}' covaries the disturbance of {fixed}, whose "
+                "variance is fixed at 1 (identification='std_lv' or all "
+                "loadings freed). Use identification='marker' for factors "
+                "with correlated disturbances."
+            )
 
 
 def _spec_has_categorical(spec: Spec) -> bool:
@@ -2122,12 +2445,19 @@ def _reject_nan_predictors(
 
 
 def _identify_residual_blocks(spec: Spec) -> tuple[set[str], list[set[str]]]:
-    """Return variables in residual blocks and the blocks themselves."""
-    if not spec.residual_covs:
+    """Return variables in residual blocks and the blocks themselves.
+
+    Only ``~~`` among observed path variables forms an LKJ block.
+    Measurement-model pairs are compiled from ``GraphInfo.pair_blocks``.
+    """
+    from pathmc.measurement import path_residual_covs
+
+    residual_covs = path_residual_covs(spec)
+    if not residual_covs:
         return set(), []
 
     ug = nx.Graph()
-    for rc in spec.residual_covs:
+    for rc in residual_covs:
         ug.add_edge(rc.var1, rc.var2)
 
     blocks = list(nx.connected_components(ug))
@@ -2335,8 +2665,13 @@ def _apply_transform_chain(
 
 
 def _validate_residual_cov_families(spec: Spec, families: dict[str, str]) -> None:
-    """Raise if any variable in a ``~~`` pair is non-Gaussian."""
-    allowed = {"gaussian"}
+    """Raise if any variable in a ``~~`` pair is non-Gaussian.
+
+    ``latent_normal`` is allowed: graph construction already rejects latents
+    in observed path blocks, so it only reaches here as an endogenous
+    factor's disturbance.
+    """
+    allowed = {"gaussian", "latent_normal"}
     for rc in spec.residual_covs:
         for var in (rc.var1, rc.var2):
             family = families.get(var, "gaussian")

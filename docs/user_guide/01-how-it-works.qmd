@@ -173,7 +173,7 @@ After `m = pathmc.model(spec, data=df)`, the `PathModel` object provides methods
 
 ## Scope
 
-pathmc implements **observed-variable path analysis** — structural equation models where every variable in the DAG is either observed (a column in the data) or a deterministic function of its observed parents (a latent mediator). It does not support latent factor models or CFA/SEM measurement models. The DSL supports multiple likelihood families (Gaussian, Bernoulli, Poisson, NegBinomial, StudentT), correlated residuals via `~~`, panel data with hierarchical random effects, and domain-specific transforms with estimable parameters (adstock, logistic saturation).
+pathmc implements **path analysis and linear structural equation models**. A variable in the DAG is observed (a column in the data), a latent mediator determined by its parents, or a latent factor measured by observed indicators through `=~` (CFA and SEM; see [Latent Variable Models](22-latent-variable-models.qmd)). The DSL supports multiple likelihood families (Gaussian, Bernoulli, Poisson, NegBinomial, StudentT), correlated residuals via `~~`, panel data with hierarchical random effects, and domain-specific transforms with estimable parameters (adstock, logistic saturation).
 
 
 ## Design principles

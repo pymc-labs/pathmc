@@ -31,14 +31,17 @@ See the [Overview](how-it-works.qmd) for the birds-eye architecture overview.
 
 ## The DSL
 
-A pathmc specification is a multi-line string describing the structural relationships among observed variables.
-Three operators are supported:
+A pathmc specification is a multi-line string describing the structural relationships among variables.
+Four operators are supported:
 
 | Syntax | Meaning | Example |
 |--------|---------|---------|
 | `~`  | Regression (directed edge) | `Y ~ X1 + X2` |
 | `~~` | Residual covariance | `M1 ~~ M2` |
 | `:=` | Defined parameter | `indirect := a*b` |
+| `=~` | Latent factor measured by indicators | `F =~ y1 + y2 + y3` |
+
+This page covers the first three. For `=~`, and for what `~~` means between indicators, see [Latent Variable Models](22-latent-variable-models.qmd).
 
 Statements are separated by newlines or semicolons.
 

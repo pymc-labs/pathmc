@@ -19,11 +19,12 @@ Provides the logic behind ``PathModel.effects_summary()`` and
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence, Set
 
 import re
 import warnings
 from dataclasses import dataclass
+from typing import Literal
 
 import narwhals.stable.v1 as nw
 import numpy as np
@@ -31,8 +32,13 @@ import pandas as pd
 import xarray as xr
 
 from pathmc.compile import predictor_coordinate
-from pathmc.idata import DEFAULT_HDI_PROB, beta_draws, hdi, hdi_label
-from pathmc.parse import Spec, Term, _reject_defined_param_label_collisions
+from pathmc.idata import DEFAULT_HDI_PROB, hdi, hdi_label
+from pathmc.parse import (
+    Regression,
+    Spec,
+    Term,
+    _reject_defined_param_label_collisions,
+)
 from pathmc.reprs import ReprSpec, ResultReprMixin
 from pathmc.scaling import ScaleContext, ScalingFactors
 
@@ -153,39 +159,103 @@ def _is_compiled_by_var_edge(post, variable: str, *, fixed: bool) -> bool:
     return "unit" in post[beta_var].dims
 
 
-def _compiled_edge_draws(
-    idata: xr.DataTree,
-    lhs: str,
-    variable: str,
-    *,
-    coordinate: str | None = None,
-    fixed: bool = False,
-) -> np.ndarray:
-    """Posterior draws for one regression edge.
+SignAnchors = Mapping[str, Set[str]]
+"""Indicator to the unit-variance factors whose sign its loading carries."""
+
+
+@dataclass(frozen=True)
+class CoefficientSource:
+    """Where the reported draws of one regression term live.
+
+    Attributes
+    ----------
+    kind : {"fixed", "flat", "dedicated"}
+        ``"fixed"``: a value written in the spec. ``"flat"``: an entry of
+        ``beta_{lhs}`` along ``{lhs}_predictors`` (or a ``by_var`` term's own
+        ``beta_{variable}``). ``"dedicated"``: a variable of its own, such as
+        a unit-variance factor's sign-anchor loading ``lambda_marker_{F}``.
+    lhs, variable : str
+        The term's equation and predictor.
+    coordinate : str | None
+        The ``{lhs}_predictors`` label of a flat term.
+    value : float | None
+        The value of a fixed term.
+    name : str | None
+        The posterior variable of a dedicated term.
+    """
+
+    kind: Literal["fixed", "flat", "dedicated"]
+    lhs: str
+    variable: str
+    coordinate: str | None = None
+    value: float | None = None
+    name: str | None = None
+
+
+def coefficient_source(
+    reg: Regression, term: Term, sign_anchors: SignAnchors | None = None
+) -> CoefficientSource:
+    """Locate the reported draws of *term* in *reg*'s equation.
+
+    Every reader of coefficient draws (labels, path products, effect
+    summaries and the SEM parameter table) goes through this, so they agree
+    on where each coefficient lives. *sign_anchors* comes from the model's
+    resolved measurement description; it is empty for path models.
+    """
+    if term.variable in (sign_anchors or {}).get(reg.lhs, ()):
+        return CoefficientSource(
+            "dedicated", reg.lhs, term.variable, name=f"lambda_marker_{term.variable}"
+        )
+    if term.fixed_value is not None:
+        return CoefficientSource(
+            "fixed", reg.lhs, term.variable, value=float(term.fixed_value)
+        )
+    return CoefficientSource(
+        "flat", reg.lhs, term.variable, coordinate=predictor_coordinate(reg, term)
+    )
+
+
+def coefficient_draws(post: xr.Dataset, source: CoefficientSource) -> np.ndarray:
+    """Draws of *source*, shaped ``(chain, draw, ...)``.
 
     A ``by_var`` predictor is compiled as its own ``beta_{variable}`` RV and
     removed from the flat ``beta_{lhs}`` vector. Read that RV. Do not index a
     ``beta_{lhs}`` entry the compiler dropped, and do not treat an unrelated
     ``beta_{variable}`` as this edge.
-
-    ``coordinate`` is the flat-beta label. It differs from ``variable`` when
-    two terms share a column name and the compiler assigned a distinct
-    coordinate.
     """
-    from pathmc.idata import posterior
-
-    coord = variable if coordinate is None else coordinate
-    post = posterior(idata)
-    beta_lhs = f"beta_{lhs}"
-    coord_name = f"{lhs}_predictors"
+    if source.kind == "dedicated":
+        assert source.name is not None
+        return np.asarray(post[source.name].to_numpy(), dtype=float)
+    if source.kind == "fixed":
+        assert source.value is not None
+        shape = (int(post.sizes["chain"]), int(post.sizes["draw"]))
+        return np.full(shape, source.value)
+    coord = source.variable if source.coordinate is None else source.coordinate
+    beta_lhs = f"beta_{source.lhs}"
+    coord_name = f"{source.lhs}_predictors"
     kept_in_flat = False
     if beta_lhs in post:
         beta = post[beta_lhs]
         if coord_name in beta.coords:
             kept_in_flat = coord in np.asarray(beta.coords[coord_name])
-    if not kept_in_flat and _is_compiled_by_var_edge(post, variable, fixed=fixed):
-        return _stack_samples(post[f"beta_{variable}"])
-    return beta_draws(idata, beta_lhs, coord_name, coord)
+    if not kept_in_flat and _is_compiled_by_var_edge(
+        post, source.variable, fixed=False
+    ):
+        return np.asarray(post[f"beta_{source.variable}"].to_numpy())
+    return np.asarray(post[beta_lhs].sel({coord_name: coord}).to_numpy())
+
+
+def _term_draws(
+    idata: xr.DataTree,
+    reg: Regression,
+    term: Term,
+    sign_anchors: SignAnchors | None,
+) -> np.ndarray:
+    """Flattened draws of one term, read through :func:`coefficient_source`."""
+    from pathmc.idata import posterior
+
+    source = coefficient_source(reg, term, sign_anchors)
+    return _stack_samples(coefficient_draws(posterior(idata), source))
 
 
 def _has_labeled_terms(spec: Spec) -> bool:
@@ -318,6 +388,7 @@ class EffectResult(ResultReprMixin):
 def extract_labeled_draws(
     spec: Spec,
     idata: xr.DataTree,
+    sign_anchors: SignAnchors | None = None,
 ) -> dict[str, np.ndarray]:
     """Extract posterior draws for all labeled coefficients.
 
@@ -327,6 +398,8 @@ def extract_labeled_draws(
         Parsed model specification with labeled terms.
     idata : xarray.DataTree
         Posterior samples from MCMC.
+    sign_anchors : Mapping[str, Set[str]] | None
+        A measurement model's sign anchors (see :func:`coefficient_source`).
 
     Returns
     -------
@@ -337,14 +410,7 @@ def extract_labeled_draws(
     for reg in spec.regressions:
         for term in reg.terms:
             if term.label is not None:
-                draws = _compiled_edge_draws(
-                    idata,
-                    reg.lhs,
-                    term.variable,
-                    coordinate=predictor_coordinate(reg, term),
-                    fixed=term.fixed_value is not None,
-                )
-                labeled_draws[term.label] = draws
+                labeled_draws[term.label] = _term_draws(idata, reg, term, sign_anchors)
     return labeled_draws
 
 
@@ -442,6 +508,7 @@ def build_effects_summary(
     idata: xr.DataTree,
     scaling_factors: ScalingFactors | None = None,
     data: nw.DataFrame | None = None,
+    sign_anchors: SignAnchors | None = None,
 ) -> pd.DataFrame:
     """Build a summary DataFrame of labeled coefficients and defined parameters.
 
@@ -464,7 +531,7 @@ def build_effects_summary(
         parameter must not replace that label in the summary.
     """
     _reject_defined_param_label_collisions(spec)
-    labeled_draws = extract_labeled_draws(spec, idata)
+    labeled_draws = extract_labeled_draws(spec, idata, sign_anchors)
     if scaling_factors is not None and data is not None:
         converted: dict[str, np.ndarray] = {}
         for reg in spec.regressions:
@@ -607,6 +674,7 @@ def build_standardized_effects(
     latent: set[str] | None = None,
     families: dict[str, str] | None = None,
     scaling_factors: ScalingFactors | None = None,
+    sign_anchors: SignAnchors | None = None,
 ) -> pd.DataFrame:
     """Compute stdyx-standardized coefficients from posterior draws.
 
@@ -651,7 +719,7 @@ def build_standardized_effects(
     if families is None:
         families = {}
 
-    labeled_draws = extract_labeled_draws(spec, idata)
+    labeled_draws = extract_labeled_draws(spec, idata, sign_anchors)
 
     skipped_non_gaussian: list[str] = []
     rows = []
@@ -755,6 +823,7 @@ def compute_path_effect(
     families: dict[str, str] | None = None,
     scaling_factors: ScalingFactors | None = None,
     data: nw.DataFrame | None = None,
+    sign_anchors: SignAnchors | None = None,
 ) -> EffectResult:
     """Compute the effect along a specified causal path.
 
@@ -801,7 +870,8 @@ def compute_path_effect(
     Raises
     ------
     ValueError
-        If a node in the path is not endogenous, or an edge does not exist.
+        If *path* has no ``->``, a node in the path is not endogenous, or an
+        edge does not exist.
         If the graph draws the edge only because the source is a constituent
         of an interaction (for example ``Y ~ X:Z`` and ``"X -> Y"``), the
         error names that interaction term instead of claiming the edge is
@@ -811,11 +881,17 @@ def compute_path_effect(
         coefficient would be multiplied across link scales.
     """
     nodes = [n.strip() for n in path.split("->")]
+    if len(nodes) < 2:
+        raise ValueError(
+            f"effect() takes a path such as 'X -> Y' or 'X -> M -> Y', got "
+            f"'{path}'. For a labeled coefficient or a ':=' parameter, read its "
+            "row in effects_summary()."
+        )
     _guard_non_gaussian_path(nodes, families, path)
     edges = [(nodes[i], nodes[i + 1]) for i in range(len(nodes) - 1)]
 
     reg_by_lhs = {r.lhs: r for r in spec.regressions}
-    labeled_draws = extract_labeled_draws(spec, idata)
+    labeled_draws = extract_labeled_draws(spec, idata, sign_anchors)
 
     edge_draws: list[np.ndarray] = []
     for source, target in edges:
@@ -875,13 +951,7 @@ def compute_path_effect(
         elif coef_term.label is not None and coef_term.label in labeled_draws:
             draws = labeled_draws[coef_term.label]
         else:
-            draws = _compiled_edge_draws(
-                idata,
-                target,
-                source,
-                coordinate=predictor_coordinate(reg, coef_term),
-                fixed=coef_term.fixed_value is not None,
-            )
+            draws = _term_draws(idata, reg, coef_term, sign_anchors)
         slope_addition, slope_warning = _population_slope_addition(
             idata, target, source
         )

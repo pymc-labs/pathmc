@@ -48,6 +48,7 @@ import pymc as pm
 import pytensor
 
 import pathmc
+from pathmc.parse import parse_spec
 
 RECOVER_TOL = 0.15
 
@@ -520,6 +521,22 @@ def _panel_count_data(seed=1, ngeo=5, ntime=12):
     return df
 
 
+def _sem_data(seed=3, n=200):
+    """Two factors with three indicators each, and ``F2 ~ F1 + x``."""
+    rng = np.random.default_rng(seed)
+    x = rng.normal(size=n)
+    f1 = rng.normal(size=n)
+    f2 = 0.6 * f1 + 0.4 * x + rng.normal(scale=0.7, size=n)
+    cols = {"x": x}
+    for factor, names, loads in (
+        (f1, ("y1", "y2", "y3"), (1.0, 0.8, 1.2)),
+        (f2, ("y4", "y5", "y6"), (1.0, 0.7, 1.1)),
+    ):
+        for name, load in zip(names, loads, strict=True):
+            cols[name] = load * factor + rng.normal(scale=0.5, size=n)
+    return pd.DataFrame(cols)
+
+
 _PANEL = {"unit": "geo", "time": "week"}
 
 
@@ -736,6 +753,37 @@ CELLS: tuple[ConsistencyCell, ...] = (
         pooling={"intercept": True, "slopes": ["x2"]},
         gaussian_oracle=True,
     ),
+    # Measurement model, fitted marginally. The truth is the reported
+    # (marker-scale) loadings and paths, which are Deterministics of the raw
+    # unit-variance parameters the sampler draws. MCMC only: find_MAP starts
+    # at a raw anchor of 0, a stationary point that switches each factor off.
+    ConsistencyCell(
+        id="xsec-sem-marginal",
+        spec="F1 =~ y1 + y2 + y3\nF2 =~ y4 + y5 + y6\nF2 ~ F1 + x",
+        data_factory=_sem_data,
+        params={
+            "beta_y1": [0.0],
+            "beta_y2": [0.5, 0.8],
+            "beta_y3": [-0.3, 1.2],
+            "beta_y4": [0.0],
+            "beta_y5": [0.2, 0.7],
+            "beta_y6": [0.1, 1.1],
+            "beta_F2": [0.6, 0.4],
+            "sigma_F1": 1.0,
+            "sigma_F2": 0.7,
+            **{f"sigma_y{i}": 0.5 for i in range(1, 7)},
+        },
+        truth={
+            "y2": {"F1": 0.8},
+            "y3": {"F1": 1.2},
+            "y5": {"F2": 0.7},
+            "y6": {"F2": 1.1},
+            "F2": {"F1": 0.6, "x": 0.4},
+        },
+        recover_data={"n": 1000},
+        recover_seed=41505,
+        recover_methods=frozenset({"mcmc"}),
+    ),
     ConsistencyCell(
         id="panel-logistic-saturation",
         spec="sales ~ logistic_saturation(spend, lam=lam)",
@@ -809,6 +857,10 @@ def recover(cell, method, *, sample_kwargs=None):
         pooling=cell.pooling,
         random_seed=cell.recover_seed,
     )
+    # simulate() returns drawn factor scores, which model() rejects as data
+    # columns named like factors.
+    factors = {m.factor for m in parse_spec(cell.spec).measurements}
+    simulated = simulated.drop(columns=sorted(factors & set(simulated.columns)))
     model = cell.model(data=simulated)
     if method == "map":
         with model.pymc_model:

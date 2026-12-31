@@ -347,3 +347,158 @@ class LKJResidual:
         """Return LKJ-specific prior keys for introspection."""
         block_name = "_".join(block_vars)
         return [f"chol_{block_name}"]
+
+
+def pairwise_cov(
+    sigmas: Any,
+    load_a: Any,
+    load_b: Any,
+    rows: Any,
+    cols: Any,
+) -> Any:
+    """Build ``diag(sigmas**2) + V @ V.T`` for pairwise shared causes.
+
+    Column ``p`` of ``V`` holds ``load_a[p]`` in row ``rows[p]`` and
+    ``load_b[p]`` in row ``cols[p]``, so each named pair gains the
+    covariance ``load_a[p] * load_b[p]`` and every other off-diagonal entry
+    stays 0. The result is positive definite whenever every sigma is
+    positive.
+
+    Parameters
+    ----------
+    sigmas : tensor, shape (k,)
+        Unique residual standard deviations.
+    load_a, load_b : tensor, shape (n_pairs,)
+        Loadings of the first and second member on each pair's shared cause.
+    rows, cols : array of int, shape (n_pairs,)
+        Positions of each pair's members within ``sigmas``.
+
+    Returns
+    -------
+    tensor, shape (k, k)
+        The residual covariance matrix.
+    """
+    import pytensor.tensor as pt
+
+    rows = np.asarray(rows, dtype=int)
+    cols = np.asarray(cols, dtype=int)
+    k = sigmas.shape[0]
+    n_pairs = len(rows)
+    columns = np.arange(n_pairs)
+    loadings = pt.zeros((k, n_pairs))
+    loadings = pt.set_subtensor(loadings[rows, columns], load_a)
+    loadings = pt.set_subtensor(loadings[cols, columns], load_b)
+    return pt.diag(sigmas**2) + loadings @ loadings.T
+
+
+class SharedCauseResidual:
+    """Pairwise residual covariances, each from its own shared cause.
+
+    Measurement models use lavaan's pairwise ``~~``: only the named pairs
+    covary. Each pair ``(i, j)`` gets an unobserved standard-normal cause
+    with loadings ``rescov_load_a`` on ``i`` and ``rescov_load_b`` on
+    ``j``, so the block covariance is ``diag(sigma**2) + V V^T`` and is
+    positive definite by construction. ``sigma_{var}`` is then the unique
+    part of each member's residual SD, not its total.
+
+    The loadings are created once per model for every pair; one instance
+    serves all connected components (blocks) of the pair graph.
+
+    Parameters
+    ----------
+    pairs : list[tuple[str, str]]
+        Every residual pair in the model, in the order of the loading
+        vectors.
+    load_a, load_b : tensor, shape (n_pairs,)
+        The shared-cause loadings.
+    unit_members : set[str], optional
+        Members whose unique SD is fixed at 1 rather than sampled: factors,
+        whose disturbances are built on the unit-variance (raw) scale.
+    """
+
+    def __init__(
+        self,
+        pairs: list[tuple[str, str]],
+        load_a: Any,
+        load_b: Any,
+        unit_members: set[str] | None = None,
+    ) -> None:
+        self.pairs = list(pairs)
+        self.load_a = load_a
+        self.load_b = load_b
+        self.unit_members = set(unit_members or ())
+        self.covariances: dict[str, tuple[list[str], Any]] = {}
+
+    def _block_pairs(self, block_vars: list[str]) -> list[int]:
+        members = set(block_vars)
+        return [i for i, (a, b) in enumerate(self.pairs) if {a, b} <= members]
+
+    def covariance(self, block_vars: list[str], priors: dict[str, Any] | None) -> Any:
+        """Create each member's unique scale and return the block covariance."""
+        import pytensor.tensor as pt
+
+        sigmas = pt.stack([
+            pt.constant(1.0)
+            if var in self.unit_members
+            else pt.as_tensor_variable(prior.create_variable(f"sigma_{var}"))
+            for var, prior in zip(
+                block_vars, _sigma_priors(block_vars, priors), strict=True
+            )
+        ])
+        index = self._block_pairs(block_vars)
+        position = {var: i for i, var in enumerate(block_vars)}
+        rows = [position[self.pairs[p][0]] for p in index]
+        cols = [position[self.pairs[p][1]] for p in index]
+        theta = pairwise_cov(sigmas, self.load_a[index], self.load_b[index], rows, cols)
+        self.covariances["_".join(block_vars)] = (list(block_vars), theta)
+        return theta
+
+    def cholesky(self, block_vars: list[str], priors: dict[str, Any] | None) -> Any:
+        """Return the Cholesky factor of the block's residual covariance."""
+        import pytensor.tensor as pt
+
+        return pt.linalg.cholesky(self.covariance(block_vars, priors))
+
+    def emit(
+        self,
+        block_vars: list[str],
+        mu_dict: dict[str, Any],
+        data_dict: dict[str, np.ndarray],
+        priors: dict[str, Any] | None,
+        *,
+        observed: bool = True,
+        chol: Any | None = None,
+    ) -> Any:
+        """Emit ``{block}_obs`` (observed) or a free ``{block}_joint``."""
+        block_name = "_".join(block_vars)
+        mu_stacked = pm.math.stack([mu_dict[v] for v in block_vars], axis=-1)
+        if chol is None:
+            chol = self.cholesky(block_vars, priors)
+        if observed:
+            y_stacked = np.stack([data_dict[v] for v in block_vars], axis=-1)
+            return pm.MvNormal(
+                f"{block_name}_obs", mu=mu_stacked, chol=chol, observed=y_stacked
+            )
+        return pm.MvNormal(f"{block_name}_joint", mu=mu_stacked, chol=chol)
+
+    def correlations(self) -> Any:
+        """Residual correlation of every pair, in the order of :attr:`pairs`."""
+        import pytensor.tensor as pt
+
+        values = []
+        for a, b in self.pairs:
+            for members, theta in self.covariances.values():
+                if a in members and b in members:
+                    i, j = members.index(a), members.index(b)
+                    values.append(theta[i, j] / pt.sqrt(theta[i, i] * theta[j, j]))
+                    break
+            else:
+                raise RuntimeError(
+                    f"Residual pair '{a} ~~ {b}' was never compiled; this is an "
+                    "internal ordering bug in the measurement-model compiler."
+                )
+        return pt.stack(values)
+
+    def prior_keys(self, block_vars: list[str]) -> list[str]:
+        """Return the shared-cause loading keys for introspection."""
+        return ["rescov_load_a", "rescov_load_b"]

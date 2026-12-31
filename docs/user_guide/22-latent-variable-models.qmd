@@ -1,0 +1,303 @@
+---
+title: "Latent Variable Models (CFA and SEM)"
+guide-section: "Concepts"
+---
+
+A **measurement model** treats a set of observed variables as noisy indicators of an unobserved **factor**. Reading comprehension, paragraph completion and word meaning tests all measure verbal ability; nobody observes verbal ability directly. Confirmatory factor analysis (CFA) fits measurement models alone, and a structural equation model (SEM) adds regressions among the factors.
+
+pathmc writes these models in lavaan's syntax [@rosseel2012lavaan] and fits them in PyMC. The fitted model supports the same `do()` queries as a path model, so you can ask what happens to every indicator when a factor is set by intervention.
+
+## Writing a measurement model
+
+The `=~` operator reads "is measured by":
+
+```python
+import pathmc
+
+spec = """
+visual  =~ x1 + x2 + x3
+textual =~ x4 + x5 + x6
+speed   =~ x7 + x8 + x9
+"""
+m = pathmc.model(spec, data=df)
+m.fit()
+```
+
+The factors (`visual`, `textual`, `speed`) must not be columns of `df`. Every indicator must be. Internally each `=~` statement becomes one regression per indicator, `x1 ~ 1*visual`, `x2 ~ visual`, `x3 ~ visual`, with the factor latent. Everything that works on regressions therefore also works on loadings:
+
+| Syntax | Meaning |
+|--------|---------|
+| `F =~ y1 + y2 + y3` | `y1`'s loading is fixed at 1 (the marker); the others are free |
+| `F =~ y1 + l2*y2 + y3` | Labels the loading of `y2` as `l2`, for use in `:=` |
+| `F =~ y1 + 0.5*y2 + y3` | Fixes the loading of `y2` at 0.5 |
+| `F =~ NA*y1 + y2 + y3` | Frees the marker; the factor's variance is then fixed at 1 |
+| `F2 ~ F1 + x` | A structural path between factors, or from an observed covariate (MIMIC) |
+| `y ~ F1` | An observed outcome of a factor |
+| `G =~ F1 + F2 + F3` | A second-order factor |
+
+Each factor's indicators, cross-loadings included, go in one `=~` statement: `visual =~ x1 + x2 + x3 + x9`. A second `visual =~` statement is rejected, unlike in lavaan.
+
+`model()` warns when a factor looks under-identified, for example when it has a single indicator, or two indicators and no covariance or path that ties it to the rest of the model, and when the model has more free parameters than observed moments. These checks are necessary conditions, not proofs.
+
+## Identification
+
+A factor has no natural scale, so one constraint per factor is needed. pathmc follows lavaan's two conventions:
+
+- `identification="marker"` (the default) fixes the first loading of each factor at 1, so the factor takes the scale of its first indicator and its variance is free.
+- `identification="std_lv"` fixes each factor's variance (an endogenous factor's disturbance variance) at 1 and frees every loading.
+
+```python
+m = pathmc.model(spec, data=df, identification="std_lv")
+```
+
+Both give the same fit and the same standardised solution. Under `std_lv` the covariances among exogenous factors are correlations.
+
+## Two formulations of the likelihood
+
+`formulation="marginal"` (the default) integrates the factors out. Each row's observed variables are multivariate normal with the model-implied mean and covariance, as in lavaan and blavaan [@merkle2018blavaan]. Observed covariates are held fixed, as lavaan's `fixed.x` does. The sampler sees only the model's parameters, so it is fast and mixes well.
+
+`formulation="conditional"` samples a value of every factor for every row and evaluates each indicator given those values. Use it when the marginal likelihood does not apply:
+
+- an indicator or outcome is not Gaussian, for example `families={"item1": "bernoulli"}`;
+- the data have missing values, which the conditional model imputes;
+- an equation has a transform or another nonlinear term.
+
+The conditional model samples many more parameters (one per row and factor) and needs more tuning steps. The marginal model raises an error that points to `formulation="conditional"` whenever it cannot handle a model.
+
+Both formulations name their parameters identically. The conditional model is always the one behind `do()`, `predictions()`, `sample_prior_predictive()` and `simulate()`, so a marginal fit answers every interventional query.
+
+### How the marginal likelihood is built
+
+Textbooks write the covariance a measurement model implies in LISREL form. With loadings $\Lambda$, paths among the factors $B$, factor (co)variances and disturbances $\Psi$ and indicator residual (co)variances $\Theta$:
+
+$$\Sigma_y = \Lambda (I - B)^{-1} \Psi (I - B)^{-\top} \Lambda^\top + \Theta.$$
+
+pathmc computes the same matrix in the reticular action model (RAM) form [@mcardle1984ram]. It stacks the factors and the observed endogenous variables into one vector $v$. Every one-headed arrow of the path diagram is an entry of one matrix $A$, and every two-headed arrow an entry of one matrix $S$:
+
+$$v = c + A v + \Gamma x + e, \quad \operatorname{Cov}(e) = S, \quad \Sigma_v = (I - A)^{-1} S (I - A)^{-\top}.$$
+
+The observed rows of $\Sigma_v$ are $\Sigma_y$. For a model whose arrows run only from factors to factors and from factors to indicators, ordering $v$ as factors then indicators gives
+
+$$A = \begin{pmatrix} B & 0 \\ \Lambda & 0 \end{pmatrix}, \quad S = \begin{pmatrix} \Psi & 0 \\ 0 & \Theta \end{pmatrix}, \quad (I - A)^{-1} = \begin{pmatrix} (I - B)^{-1} & 0 \\ \Lambda (I - B)^{-1} & I \end{pmatrix},$$
+
+and the observed block of $\Sigma_v$ is the LISREL formula above. pathmc uses RAM because every equation in a specification becomes entries of $A$ with no special case. An observed outcome of a factor (`x3 ~ F`), an observed mediator (`z ~ y1`), a factor regressed on a covariate (MIMIC) or a second-order factor would each need a different arrangement of LISREL matrices. The mean is $\mu(x) = (I - A)^{-1} (c + \Gamma x)$, with exogenous covariates $x$ held at their observed values, as lavaan's `fixed.x` does.
+
+The sampler builds $A$ and $S$ from the raw parameters, with every factor at unit variance (see [Priors on the sampling scale](#priors-on-the-sampling-scale)). `m.lisrel_matrices()` returns the reported-scale matrices of a fitted model as `sem_Lambda`, `sem_B`, `sem_Psi`, `sem_Theta`, `sem_nu` (intercepts) and `sem_Gamma` (covariate effects), together with the full `sem_A` and `sem_S`. A path that LISREL has no block for, such as an observed mediator, appears only in `sem_A`. The design record `docs/adr/0001-latent-measurement-models.md` in the repository explains this choice and what it costs.
+
+### A worked example
+
+This model has two factors, a path between them, a residual covariance and an observed outcome `z` that depends on a factor and on one of the indicators:
+
+```python
+spec = """
+F1 =~ y1 + y2 + y3
+F2 =~ y4 + y5 + y6
+F2 ~ F1
+z ~ F2 + y3
+y1 ~~ y4
+"""
+```
+
+pathmc stacks the factors first and then the observed variables, $v = (F_1, F_2, y_1, y_2, y_3, y_4, y_5, y_6, z)$. The rows and columns of $A$ and $S$ follow that order, and entry $A_{ij}$ is the effect of variable $j$ on variable $i$. The marker loadings of $y_1$ and $y_4$ are fixed at 1:
+
+$$
+A = \left(\begin{array}{cc|ccccccc}
+0 & 0 & 0 & 0 & 0 & 0 & 0 & 0 & 0 \\
+\beta_{21} & 0 & 0 & 0 & 0 & 0 & 0 & 0 & 0 \\
+\hline
+1 & 0 & 0 & 0 & 0 & 0 & 0 & 0 & 0 \\
+\lambda_2 & 0 & 0 & 0 & 0 & 0 & 0 & 0 & 0 \\
+\lambda_3 & 0 & 0 & 0 & 0 & 0 & 0 & 0 & 0 \\
+0 & 1 & 0 & 0 & 0 & 0 & 0 & 0 & 0 \\
+0 & \lambda_5 & 0 & 0 & 0 & 0 & 0 & 0 & 0 \\
+0 & \lambda_6 & 0 & 0 & 0 & 0 & 0 & 0 & 0 \\
+0 & \beta_{z2} & 0 & 0 & \beta_{z3} & 0 & 0 & 0 & 0
+\end{array}\right)
+\qquad
+S = \left(\begin{array}{cc|ccccccc}
+\psi_1 & 0 & 0 & 0 & 0 & 0 & 0 & 0 & 0 \\
+0 & \psi_2 & 0 & 0 & 0 & 0 & 0 & 0 & 0 \\
+\hline
+0 & 0 & \theta_1 & 0 & 0 & \theta_{14} & 0 & 0 & 0 \\
+0 & 0 & 0 & \theta_2 & 0 & 0 & 0 & 0 & 0 \\
+0 & 0 & 0 & 0 & \theta_3 & 0 & 0 & 0 & 0 \\
+0 & 0 & \theta_{14} & 0 & 0 & \theta_4 & 0 & 0 & 0 \\
+0 & 0 & 0 & 0 & 0 & 0 & \theta_5 & 0 & 0 \\
+0 & 0 & 0 & 0 & 0 & 0 & 0 & \theta_6 & 0 \\
+0 & 0 & 0 & 0 & 0 & 0 & 0 & 0 & \theta_z
+\end{array}\right)
+$$
+
+The lines split each matrix into its latent and observed blocks:
+
+- the upper-left block of $A$ is LISREL's $B$, the paths among the factors ($\beta_{21}$, `beta_F2` at `F1`);
+- the lower-left block of $A$ is $\Lambda$: the loadings (`beta_y2` at `F1`, and so on) and the effect of $F_2$ on the observed outcome $z$ ($\beta_{z2}$);
+- the upper-left block of $S$ is $\Psi$: the variance of $F_1$ and the disturbance variance of $F_2$ (`sigma_F1` and `sigma_F2`, squared);
+- the lower-right block of $S$ is $\Theta$: the residual variances (`sigma_y1` and so on, squared) and the covariance $\theta_{14}$ that `y1 ~~ y4` frees;
+- the lower-right block of $A$ holds paths between observed variables, here $\beta_{z3}$ from `z ~ y3`.
+
+LISREL has no matrix for that last block. With $\beta_{z3} = 0$, the observed block of $(I - A)^{-1}$ is the identity and the implied covariance of the observed variables is the LISREL formula. With $\beta_{z3} \neq 0$ it is not. LISREL-based software handles the path with a phantom factor, a latent copy of $y_3$ with a single indicator, so that the path becomes an entry of $B$. In RAM the path is one more entry of $A$, and $\Sigma_v = (I - A)^{-1} S (I - A)^{-\top}$ holds without change.
+
+On a fitted model, `m.lisrel_matrices()` returns these matrices per draw, with the variable names as coordinates:
+
+```python
+mats = m.lisrel_matrices()
+mats["sem_A"].mean(("chain", "draw")).to_pandas()  # A above, posterior mean
+mats["sem_Lambda"]  # its lower-left block
+```
+
+`sem_Lambda`, `sem_B`, `sem_Psi` and `sem_Theta` are the four blocks above. $\beta_{z3}$ appears only in `sem_A`.
+
+### Reading the algebra as path tracing
+
+The two formulas are Wright's path-tracing rules [@wright1934method] written as matrix products. Order the variables so that every cause comes before its effects, as above. Every arrow then sits below the diagonal of $A$, so $A^m = 0$ for a model with $m$ stacked variables and the inverse is a finite sum:
+
+$$(I - A)^{-1} = I + A + A^2 + \dots + A^{m-1}.$$
+
+Entry $(i, j)$ of $A^k$ adds up, over every directed path of length $k$ from $j$ to $i$, the product of the coefficients along it. Inverting $I - A$ therefore enumerates every path between every pair of variables, and `m.total_effects()` is $(I - A)^{-1} - I$, the paths of length one or more. In the worked example, $F_1$ reaches $z$ along two paths of length two, $F_1 \to F_2 \to z$ and $F_1 \to y_3 \to z$, so the total effect of $F_1$ on $z$ is
+
+$$\left[(I - A)^{-1}\right]_{z, F_1} = \beta_{21}\,\beta_{z2} + \lambda_3\,\beta_{z3},$$
+
+both terms coming from $A^2$.
+
+The covariance $\Sigma_v = (I - A)^{-1} S (I - A)^{-\top}$ reads the same way. To find the covariance of $i$ and $j$, trace back from $i$ against the arrows, cross exactly one two-headed arrow of $S$, then trace forward along the arrows to $j$; multiply the coefficients along each such route and add the routes up. The left factor walks back from $i$, $S$ is the one crossing, and the transposed factor walks out to $j$. For example, $y_2$ and $y_6$ share no residual covariance, and their only route runs back from $y_2$ to $F_1$, across the variance $\psi_1$, and forward through $F_2$, so $\operatorname{Cov}(y_2, y_6) = \lambda_2\,\psi_1\,\beta_{21}\,\lambda_6$. The pair `y1 ~~ y4` adds a route that crosses $\theta_{14}$ directly, which is why it raises $\operatorname{Cov}(y_1, y_4)$ above what the factors explain.
+
+This is also why RAM suits pathmc: the matrix $A$ is the graph pathmc already builds from the specification, so the likelihood adds algebra over that graph, not a second representation of it.
+
+## Residual covariances
+
+Between indicators, and between the disturbances of endogenous factors, `~~` works as in lavaan: it frees the named covariances only.
+
+```python
+spec = """
+ind60 =~ x1 + x2 + x3
+dem60 =~ y1 + y2 + y3 + y4
+dem65 =~ y5 + y6 + y7 + y8
+dem60 ~ ind60
+dem65 ~ ind60 + dem60
+y1 ~~ y5
+y2 ~~ y4 + y6
+"""
+```
+
+`y2 ~~ y4 + y6` frees two covariances; `y4` and `y6` stay uncorrelated. Each pair gets its own standard-normal shared cause with loadings `rescov_load_a` (positive) and `rescov_load_b`, so the residual covariance is `rescov_load_a * rescov_load_b` and `sigma_{indicator}` is the unique part of that indicator's residual SD. The two loadings lie on a ridge, and only their product is identified. Read the covariance from `parameter_table()` and the correlation from `rescov_corr`, not from the loadings.
+
+Shared causes cannot produce every residual covariance matrix when the pairs form a cycle, such as `y2 ~~ y4`, `y4 ~~ y8`, `y8 ~~ y6` and `y6 ~~ y2` in the Political Democracy model. Each pair uses at least `2 |r|` of its members' residual variance for a residual correlation `r`, so around a cycle whose pairs share one size of correlation that size cannot exceed 0.5. Pairs that form a tree have no such limit. If a cyclic model's `rescov_corr` draws pile up near 0.5, the limit may be binding.
+
+Between observed variables that are not indicators, `~~` keeps its path-model meaning: the connected variables form one LKJ block with a full residual correlation matrix (see [Model Specification](11-model-specification.qmd)).
+
+Exogenous factors covary freely by default, as in lavaan.
+
+## Priors on the sampling scale
+
+Factors are sampled at unit variance with an anchor loading that may take either sign, and the reported parameters are computed from those draws [@erosheva2017reflection]. Without this, a chain can get stuck in a mirror-image local mode in which the marker indicator is cut off from its factor.
+
+The default priors are on the sampled scale and scaled to each indicator's observed SD. `m.priors()` lists every one under the name `set_priors()` accepts:
+
+- `lambda_marker_{factor}_raw` is the anchor loading on the unit-variance factor;
+- `beta_{var}_raw` replaces `beta_{var}` in every equation that involves a factor;
+- `sigma_{indicator}` is an indicator's residual SD;
+- `rescov_load_a` and `rescov_load_b` are the pair loadings (`_raw` when a pair involves a factor).
+
+```python
+from pathmc import Prior
+
+m = pathmc.model(
+    spec,
+    data=df,
+    priors={"lambda_marker_visual_raw": Prior("Normal", mu=0, sigma=2)},
+)
+m.priors()
+```
+
+The posterior reports the familiar parameters (`beta_x2`, `sigma_visual`, `chol_speed_textual_visual_corr`) as Deterministics. Read convergence diagnostics on those. A raw anchor is bimodal by design, so its r-hat can be large while every reported value has converged. `m.summary()` therefore lists only the reported parameters; `m.summary(raw=True)` adds the sampled `_raw` parameters and, under `formulation="conditional"`, the per-row factor draws.
+
+## Results
+
+### Parameter table and report
+
+`m.parameter_table()` returns one row per parameter in the layout of lavaan's `parameterEstimates()`: loadings (`=~`), regressions (`~`), covariances and variances (`~~`), intercepts (`~1`) and defined parameters (`:=`). Each row has the posterior mean, SD, HDI, r-hat, bulk ESS and **std.all**. Variances of indicators and endogenous factors are residual (disturbance) variances.
+
+`m.sem_report()` renders the same table for publication, with one section per kind of parameter and a header with the sample size, free parameters, sampler diagnostics and fit measures:
+
+```python
+report = m.sem_report()
+report  # HTML in a notebook, text in a terminal
+report.to_latex(caption="Three-factor CFA", label="tab:cfa")  # booktabs
+report.to_markdown()
+report.to_frame()  # the tidy parameter table
+```
+
+Pass `diagnostics=False` to drop the r-hat and ESS columns, `decimals=` to set the precision, and `hdi_prob=` for another interval.
+
+### Standardised estimates
+
+std.all is lavaan's completely standardised solution: a coefficient times `sd(predictor) / sd(outcome)`, a covariance divided by both SDs, and a variance divided by the total variance. Every SD is model-implied, for factors and indicators alike, and std.all is computed per draw. `m.standardized()` reports std.all for the labeled terms of a measurement model.
+
+### Residual correlations
+
+`m.residual_correlations()` shows where a model fits badly. Each entry is an observed correlation minus the correlation the model implies, averaged over the posterior (lavaan's `lavResiduals()` convention). A large positive entry means two variables move together more than the model allows, a common sign of a missing loading or residual covariance; `kind="draws"` returns the residuals of every draw. Plotted as a heatmap, it usually says more than any single fit index: see the [Holzinger and Swineford example](../docs/examples/latent-variables/cfa_holzinger_swineford.qmd).
+
+```python
+resid = m.residual_correlations()  # square DataFrame
+resid.where(resid.abs() > 0.1)  # the pairs the model misses
+```
+
+### Fit measures
+
+`m.fit_measures()` computes, for every posterior draw, the model-implied moments and five measures:
+
+- `chi2`: lavaan's maximum likelihood test statistic against the saturated model;
+- `chi2_rep`: the same statistic for a dataset replicated from that draw;
+- `srmr`: the standardised root mean square residual of the covariances;
+- `crmr`: the correlation root mean square residual, which compares correlations and so leaves out the variances;
+- `brmsea`: the Bayesian RMSEA of @hoofs2018brmsea.
+
+The posterior predictive p-value `ppp` is the share of draws with `chi2_rep >= chi2`. A value near 0 says the observed data fit worse than data the model generates itself, and values near 0.5 show no detectable misfit.
+
+```python
+fit = m.fit_measures(random_seed=0)
+fit.ppp, fit.df
+fit.summary()
+```
+
+The posterior mean of `chi2` is not lavaan's chi-square. lavaan evaluates the statistic at the ML estimate, where it is smallest; a posterior draw sits away from that point, so the posterior mean runs larger, by roughly the number of free parameters in a large sample. Judge the fit by the PPP, which compares each draw's `chi2` with a replicate at the same draw, not by the size of `chi2`.
+
+Each draw's `srmr` and `crmr` also count how far that draw sits from the centre of the posterior, so their posterior means run above lavaan's ML values, especially in small samples. `srmr_mean` and `crmr_mean` average the residuals over the draws first and then take the root mean square; at the ML estimate they equal lavaan's `srmr` and `crmr`. `sem_report()` shows `crmr_mean`, because the variances, whose posterior is wide in small samples, do not enter it. On the Political Democracy data (75 countries) the mean of the per-draw SRMR is 0.16 with or without Bollen's correlated errors, while `crmr_mean` falls from 0.061 to 0.050 (lavaan's CRMR for Bollen's model: 0.049). Some texts average the correlation residuals over all `p(p + 1) / 2` elements, counting the zero diagonal; that value is `crmr_mean * sqrt((p - 1) / (p + 1))` for `p` observed variables.
+
+The BRMSEA includes parameter uncertainty too, so it runs larger than lavaan's RMSEA. Compare it across models fitted to the same data, not with lavaan's cut-offs. The BRMSEA uses the free-parameter count as its effective number of parameters; pass `p_d=` to use another value.
+
+To compare models, use LOO on the marginal likelihood. `fit()` returns the posterior, so `az.compare({"a": m1.fit(), "b": m2.fit()}, var_name="sem_obs")` ranks two models fitted to the same data. LOO is reported only for the marginal formulation. The conditional formulation's pointwise likelihood conditions on sampled factor scores, so it scores reconstruction of the data rather than prediction of new rows.
+
+### Factor scores, implied moments, total effects and model matrices
+
+- `m.factor_scores()` returns each row's expected factor values given its data (the regression method, averaged over the posterior). `m.factor_scores("draws")` returns one sampled score per draw.
+- `m.implied_moments()` returns the per-draw mean and covariance of the observed variables.
+- `m.total_effects()` returns, per draw, the sum over every directed path from each variable to each other variable, $(I - A)^{-1} - I$, where $A$ holds every loading and path (see [How the marginal likelihood is built](#how-the-marginal-likelihood-is-built)).
+- `m.lisrel_matrices()` returns, per draw, the reported-scale $\Lambda$, $B$, $\Psi$, $\Theta$, intercepts and covariate effects, and the full RAM matrices. `m.lisrel_matrices(add_to_posterior=True)` also stores them in the posterior of the results `fit()` returned, so `az.summary(idata, var_names=["sem_Lambda"])` and trace plots read them like any other parameter.
+
+### Interventions
+
+Factors are nodes of the DAG like any other, so `do()` and its wrappers take them as treatments and outcomes:
+
+```python
+m.ate("dem65", "ind60", values=(0, 1))  # total effect of industrialisation
+m.do(set={"dem60": 1.0}, kind="predictive")  # every indicator under the intervention
+```
+
+The average treatment effect of a unit shift equals the corresponding entry of `total_effects()`.
+
+## Differences from lavaan
+
+- All of a factor's indicators go in one `=~` statement.
+- A variance statement that restates a free variance (`y1 ~~ y1`, or `F ~~ F` for a factor scaled by a fixed loading) is accepted and changes nothing. `F ~~ F` on a factor whose variance is fixed at 1 (`identification="std_lv"`, or `NA*` on the first indicator with no other fixed loading) raises, because pathmc has no syntax to free that variance.
+- Fixed or labeled covariances (`F1 ~~ 0*F2`) and `~~` on a unit-variance disturbance are rejected with an error that suggests an alternative.
+- `~~` between an indicator or factor and an observed path variable that is neither (`y1 ~~ z`) is rejected; lavaan frees that covariance. In a measurement model `~~` pairs two indicators, two factors or two path variables.
+- A factor with every loading freed (`NA*`) gets unit variance automatically; lavaan needs `F ~~ 1*F`.
+- Under `identification="std_lv"` a loading may be fixed only at 0. lavaan also accepts a non-zero fixed loading such as `F =~ 0.5*x1 + x2`, which fixes both the factor's variance and that loading, a testable constraint rather than a choice of scale. pathmc raises instead, because that combination fixes the factor's sign and chains can stick in a mode where every free loading has the wrong sign. Use `identification="marker"`, where the fixed loading sets the scale and the factor's variance is estimated, or free the loading.
+- Intercepts are always free and factor means are fixed at 0, so pathmc counts one more parameter per indicator than lavaan's default `cfa()` and also counts the means as moments. The degrees of freedom agree.
+- The fit measures are Bayesian (per draw); there is no CFI or TLI.
+
+## Not supported yet
+
+Multi-group models, equality constraints across groups, free latent means, missing data under the marginal likelihood, a path between the two members of a `~~` pair when the parent has missing values (`formulation="conditional"` raises; drop those rows or the path), panel data, `scaling=`, interactions or transforms of a factor, and `falsify()`, `refute_placebo()`, `sensitivity()` and `counterfactual()` on measurement models. See the [examples](../docs/examples/latent-variables/cfa_holzinger_swineford.qmd) for complete analyses of three classic datasets.

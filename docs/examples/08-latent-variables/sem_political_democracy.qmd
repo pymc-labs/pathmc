@@ -1,0 +1,214 @@
+---
+title: "Structural Equation Model: Industrialisation and Political Democracy"
+author:
+  - name: "Nathaniel Forde"
+description: "Bollen's classic SEM: three latent factors, correlated measurement errors, direct and indirect effects, and do() on a latent factor."
+tags: [Latent Variables, Causal Inference, do-Operator, Mediation]
+image: thumbnails/sem_political_democracy.png
+jupyter: pathmc
+---
+
+Bollen [-@bollen1989structural] asked whether industrialisation in 1960 raised the level of political democracy in developing countries, both in 1960 and five years later. Neither quantity can be measured directly. Each is a **latent factor** with several observed indicators for 75 countries:
+
+- **ind60** (industrialisation, 1960): GNP per capita (`x1`), energy consumption per capita (`x2`) and the share of the labour force in industry (`x3`);
+- **dem60** and **dem65** (political democracy, 1960 and 1965): expert ratings of press freedom (`y1`, `y5`), freedom of political opposition (`y2`, `y6`), fairness of elections (`y3`, `y7`) and effectiveness of the elected legislature (`y4`, `y8`).
+
+The structural part is a mediation model among the factors. Industrialisation affects democracy in 1965 directly, and indirectly through democracy in 1960.
+
+```{python}
+import warnings
+
+import arviz as az
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+
+import pathmc
+from pathmc.paths import data_dir
+
+warnings.filterwarnings("ignore", category=FutureWarning)
+
+df = pd.read_csv(data_dir / "political_democracy.csv")
+df.describe().T[["mean", "std"]].round(2)
+```
+
+## The structural model
+
+Labels on the structural paths (`a`, `b`, `c`) let `:=` define the indirect and total effects of industrialisation on democracy in 1965.
+
+```{python}
+measurement = """
+ind60 =~ x1 + x2 + x3
+dem60 =~ y1 + y2 + y3 + y4
+dem65 =~ y5 + y6 + y7 + y8
+"""
+structural = """
+dem60 ~ a*ind60
+dem65 ~ c*ind60 + b*dem60
+indirect := a*b
+total := c + a*b
+"""
+plain = pathmc.model(measurement + structural, data=df)
+plain.graph()
+```
+
+```{python}
+idata_plain = plain.fit(random_seed=2, progressbar=False)
+fit_plain = plain.fit_measures(random_seed=0)
+fit_plain
+```
+
+A PPP this small means the observed data fit worse than nearly every dataset the model generates. Something systematic is missing, and the residual correlations below show what.
+
+## Correlated measurement errors
+
+The same four ratings were made in 1960 and in 1965. Whatever makes a rating source drift from true democracy, such as a rater's biases, is likely to persist across the two years. So the residual of each 1960 rating should covary with its 1965 counterpart: `y1 ~~ y5`, `y2 ~~ y6`, `y3 ~~ y7` and `y4 ~~ y8`. Bollen also lets `y2` and `y4`, and `y6` and `y8`, covary, attributing it to a shared data source.
+
+Among indicators, `~~` works as in lavaan: it frees each named covariance and nothing else. `y2 ~~ y4 + y6` frees two covariances, and `y4` and `y6` stay uncorrelated.
+
+```{python}
+residuals = """
+y1 ~~ y5
+y2 ~~ y4 + y6
+y3 ~~ y7
+y4 ~~ y8
+y6 ~~ y8
+"""
+bollen = pathmc.model(measurement + structural + residuals, data=df)
+idata_bollen = bollen.fit(random_seed=2, progressbar=False)
+fit_bollen = bollen.fit_measures(random_seed=0)
+fit_bollen
+```
+
+`residual_correlations()` shows where the change comes from. Each cell is an observed correlation minus the one the model implies, averaged over the posterior:
+
+```{python}
+# | label: fig-resid
+# | fig-cap: "Observed minus model-implied correlations without and with Bollen's correlated errors. Red pairs are more correlated than the model allows."
+order = ["x1", "x2", "x3", "y1", "y2", "y3", "y4", "y5", "y6", "y7", "y8"]
+
+
+def residual_heatmap(ax, resid, title):
+    values = resid.loc[order, order].to_numpy()
+    upper = np.triu(np.ones_like(values, dtype=bool))
+    image = ax.imshow(
+        np.ma.masked_array(values, upper), cmap="RdBu_r", vmin=-0.2, vmax=0.2
+    )
+    for i, j in zip(*np.tril_indices(len(order), k=-1)):
+        ax.text(j, i, f"{values[i, j]:.2f}", ha="center", va="center", fontsize=6)
+    ax.set_xticks(range(len(order)), order)
+    ax.set_yticks(range(len(order)), order)
+    ax.set_title(title)
+    for spine in ax.spines.values():
+        spine.set_visible(False)
+    return image
+
+
+fig, axes = plt.subplots(1, 2, figsize=(11, 5))
+residual_heatmap(axes[0], plain.residual_correlations(), "Plain")
+image = residual_heatmap(axes[1], bollen.residual_correlations(), "Correlated errors")
+fig.colorbar(image, ax=axes, shrink=0.8, label="observed − implied")
+plt.show()
+```
+
+Without the correlated errors, the model under-predicts the correlation of the two opposition ratings (`y2`, `y6`) and of the two press-freedom ratings (`y1`, `y5`), pairs that Bollen's model frees. With them, those residuals shrink to 0.05 or less, `crmr_mean` falls, and the PPP rises to about one half, so the realised data no longer stand out from the replicates. The largest residuals that remain link GNP per capita (`x1`) with the 1960 legislature rating (`y4`) and the 1965 press-freedom rating (`y5`). Neither model has a term for them, and with the PPP showing no overall misfit, a direct path from GNP to those ratings would be a new hypothesis to test rather than a repair to make on sight.
+
+ The comparison is the same as lavaan's: a chi-square of 38.1 on 35 degrees of freedom (p = 0.33) with the correlated errors, against 72.5 on 41 (p = 0.002) without them. Leave-one-out cross-validation on the marginal likelihood points the same way:
+
+```{python}
+az.compare(
+    {"plain": idata_plain, "correlated errors": idata_bollen}, var_name="sem_obs"
+)
+```
+
+The LOO difference is about 10 with a standard error of about 6, a modest gap with only 75 countries. The PPP gives the clearest verdict.
+
+`crmr_mean` is computed from the residuals averaged over draws, as in the figure. The SRMR of each draw, by contrast, also counts how far that draw sits from the centre of the posterior. With 75 countries that uncertainty dominates, so the posterior mean of the per-draw SRMR is about the same for both models (see [Latent Variable Models](/user-guide/latent-variable-models.html)).
+
+## Results
+
+```{python}
+report = bollen.sem_report(random_seed=0)
+report
+```
+
+The loadings, structural paths and residual covariances agree with lavaan's published ML estimates (for example, `dem65 ~ dem60` 0.837 and `y2 ~~ y6` 2.153), within posterior uncertainty. The Std.all column matches lavaan's completely standardised solution. Democracy is highly stable: a one-SD rise in democracy in 1960 predicts about 0.87 SD more in 1965. The 1965 disturbance variance is small, so dem60 and ind60 explain most of dem65.
+
+The same table exports for a paper:
+
+```{python}
+print(report.to_latex(caption="Political Democracy SEM", label="tab:pd")[:900])
+```
+
+## Direct, indirect and total effects
+
+`effects_summary()` reports the labeled paths and the defined parameters, with full posterior uncertainty:
+
+```{python}
+bollen.effects_summary().round(3)
+```
+
+`total_effects()` sums every directed path between each pair of variables, for every draw. Its entry for `ind60 -> dem65` equals the defined `total`. Because loadings are paths too, it also gives the effect of industrialisation on each 1965 rating:
+
+```{python}
+totals = bollen.total_effects()
+pd.DataFrame({
+    "total effect of ind60": totals
+    .sel(cause="ind60")
+    .mean(("chain", "draw"))
+    .to_series(),
+}).loc[["dem60", "dem65", "y5", "y6", "y7", "y8"]].round(3)
+```
+
+```{python}
+# | label: fig-effects
+# | fig-cap: "Posterior of the direct, indirect and total effects of industrialisation (1960) on democracy (1965), in units of the press-freedom rating that anchors dem65."
+total = totals.sel(outcome="dem65", cause="ind60").to_numpy().reshape(-1)
+beta = idata_bollen.posterior["beta_dem65"]
+direct = beta.sel(dem65_predictors="ind60").to_numpy().reshape(-1)
+indirect = total - direct
+fig, ax = plt.subplots(figsize=(7, 3))
+for values, label in [
+    (direct, "direct (c)"),
+    (indirect, "indirect (a·b)"),
+    (total, "total"),
+]:
+    ax.hist(values, bins=50, alpha=0.5, density=True, label=label)
+ax.axvline(0, color="black", lw=0.8)
+ax.set(xlabel="effect of a one-unit rise in ind60 on dem65", ylabel="density")
+ax.legend()
+plt.tight_layout()
+plt.show()
+```
+
+Most of the effect runs through democracy in 1960. The direct path is about half the size of the indirect one, and its interval comes much closer to zero.
+
+## Intervening on a latent factor
+
+The factors are nodes of the causal graph, so `do()` can set one. Under the model's assumptions (no unmeasured confounding of the structural paths), `ate()` estimates what would happen to democracy in 1965 if industrialisation were raised by one unit everywhere:
+
+```{python}
+ate = bollen.ate("dem65", "ind60", values=(0, 1))
+ate
+```
+
+The interventional effect equals the total effect computed from the path coefficients, draw by draw. `do()` also propagates the intervention to every indicator. Here is the 1965 press-freedom rating (`y5`) for countries with industrialisation held one unit below and one unit above average:
+
+```{python}
+low = bollen.do(set={"ind60": -1.0}, kind="predictive", random_seed=1)
+high = bollen.do(set={"ind60": 1.0}, kind="predictive", random_seed=1)
+pd.DataFrame(
+    {
+        "ind60 = -1": [low.mean(v) for v in ["y1", "y5"]],
+        "ind60 = +1": [high.mean(v) for v in ["y1", "y5"]],
+    },
+    index=["y1 (press freedom, 1960)", "y5 (press freedom, 1965)"],
+).round(2)
+```
+
+## Summary
+
+- `=~` defines the measurement model and `~` the structural model among factors, in lavaan's syntax.
+- Among indicators, `~~` frees only the named residual covariances. `residual_correlations()` shows the misfit they repair, and the posterior predictive check and LOO both detect it.
+- `sem_report()` gives lavaan's estimates and standardised solution with posterior uncertainty and sampler diagnostics.
+- `:=` and `total_effects()` decompose the effect of a factor into direct and indirect paths, and `ate()` and `do()` give the same total effect as an intervention.

@@ -47,6 +47,8 @@ from pathmc._model import (  # noqa: E402
     simulate_params_template,
 )
 from pathmc.refute import PlaceboRefutationResult  # noqa: E402
+from pathmc.sem_report import SEMReport  # noqa: E402
+from pathmc.sem_results import FitMeasures  # noqa: E402
 from pathmc.sensitivity import SensitivityResult  # noqa: E402
 from pathmc.scaling import Scaling, ScalingFactors  # noqa: E402
 from pathmc.simulate import DoResult, EstimandResult  # noqa: E402
@@ -72,12 +74,14 @@ __all__ = [
     "EffectResult",
     "EstimandResult",
     "FalsificationResult",
+    "FitMeasures",
     "ImplicationTestResult",
     "InterpretResult",
     "ParamSpec",
     "PathModel",
     "PlaceboRefutationResult",
     "Prior",
+    "SEMReport",
     "Scaling",
     "ScalingFactors",
     "SensitivityResult",
