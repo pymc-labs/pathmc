@@ -136,6 +136,30 @@ def test_incomplete_recording_does_not_collect(
     assert "incomplete" in capsys.readouterr().err
 
 
+def test_a_test_without_a_new_timing_is_an_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    items = [
+        _Item("tests/test_a.py::test_one"),
+        _Item("tests/test_b.py::test_two"),
+    ]
+    monkeypatch.setattr(drift, "collect_per_commit_items", lambda: items)
+    old_path = tmp_path / "old.json"
+    new_path = tmp_path / "new.json"
+    old_path.write_text("{}")
+    new_path.write_text(json.dumps({"tests/test_a.py::test_one": 500.0}))
+    code = drift.main([
+        "--old",
+        str(old_path),
+        "--new",
+        str(new_path),
+        "--splits",
+        "2",
+    ])
+    assert code == 1
+    assert "tests/test_b.py::test_two" in capsys.readouterr().err
+
+
 def test_test_shard_requires_group_and_splits() -> None:
     # CI runs `make test-shard GROUP=1 SPLITS=4`. Make exports those
     # assignments in MAKEFLAGS, and a child make treats them as command-line
@@ -176,19 +200,94 @@ def test_weekly_split_count_matches_the_ci_matrix() -> None:
     assert int(splits.group(1)) == len(groups)
 
 
-def test_timing_record_runs_the_full_selection() -> None:
+STUB = """
+import json, subprocess, sys
+from pathlib import Path
+
+LOG, FAILING, REPEATING = sys.argv[1:4]
+args = sys.argv[4:]
+if args[0] == "python":
+    sys.exit(subprocess.call([sys.executable, *args[1:]]))
+
+
+def option(name):
+    return args[args.index(name) + 1]
+
+
+group = option("--group")
+durations = Path(option("--durations-path"))
+with open(LOG, "a") as log:
+    log.write(json.dumps({"args": args, "seed": durations.read_text()}) + "\\n")
+test = "1" if group == REPEATING else group
+durations.write_text(json.dumps({f"tests/test_a.py::test_{test}": 1.0}))
+Path(option("--junitxml")).write_text(
+    "<testsuites><testsuite><testcase/></testsuite></testsuites>"
+)
+sys.exit(group == FAILING)
+"""
+
+
+def _record_with_stub(
+    tmp_path: Path, failing_group: str = "none", repeating_group: str = "none"
+) -> tuple[subprocess.CompletedProcess[str], list[dict]]:
+    """Run the recipe with a stand-in for `uv run` that logs each pytest call."""
+    stub = tmp_path / "stub.py"
+    log = tmp_path / "calls.jsonl"
+    stub.write_text(STUB)
     result = subprocess.run(
-        ["make", "-n", "record-test-durations"],
+        [
+            "make",
+            "record-test-durations",
+            f"UV_RUN={sys.executable} {stub} {log} {failing_group} {repeating_group}",
+            f"DURATIONS_PATH={tmp_path / 'fresh.test_durations'}",
+            f"JUNIT_PATH={tmp_path / 'fresh-junit.xml'}",
+        ],
         cwd=ROOT,
         text=True,
         capture_output=True,
-        check=True,
+        check=False,
     )
-    assert " -x " not in result.stdout
-    assert "--store-durations" in result.stdout
-    assert "--junitxml" in result.stdout
-    assert "not nightly" in result.stdout
-    assert "--splits" not in result.stdout
+    return result, [json.loads(line) for line in log.read_text().splitlines()]
+
+
+def test_timing_record_runs_every_group_in_its_own_process(tmp_path: Path) -> None:
+    result, calls = _record_with_stub(tmp_path)
+    assert result.returncode == 0, result.stderr
+
+    def option(args: list[str], name: str) -> str:
+        return args[args.index(name) + 1]
+
+    assert [option(call["args"], "--group") for call in calls] == ["1", "2", "3", "4"]
+    # pytest-split packs groups from the file it later overwrites. A different
+    # starting file in any group would skip some tests and repeat others.
+    committed = (ROOT / ".test_durations").read_text()
+    assert all(call["seed"] == committed for call in calls)
+    for call in calls:
+        assert "-x" not in call["args"]
+        assert "--store-durations" in call["args"]
+        assert "--clean-durations" in call["args"]
+        assert option(call["args"], "--splits") == "4"
+        assert option(call["args"], "-m") == "not nightly"
+
+    merged = json.loads((tmp_path / "fresh.test_durations").read_text())
+    assert merged == {f"tests/test_a.py::test_{n}": 1.0 for n in range(1, 5)}
+    assert drift.junit_testcase_count(tmp_path / "fresh-junit.xml") == 4
+
+
+def test_timing_record_fails_after_running_the_remaining_groups(
+    tmp_path: Path,
+) -> None:
+    result, calls = _record_with_stub(tmp_path, failing_group="2")
+    assert result.returncode != 0
+    assert len(calls) == 4
+    assert not (tmp_path / "fresh.test_durations").exists()
+
+
+def test_timing_record_rejects_a_test_recorded_twice(tmp_path: Path) -> None:
+    result, _ = _record_with_stub(tmp_path, repeating_group="3")
+    assert result.returncode != 0
+    assert "more than one group" in result.stderr
+    assert not (tmp_path / "fresh.test_durations").exists()
 
 
 @pytest.mark.parametrize("ending", ["", "\n", "\n\n"])

@@ -163,10 +163,11 @@ def _fuzz_settings(max_examples: int, *, deadline: int | None = None) -> setting
     )
 
 
-# Legitimate per-commit compiles finish in about a minute warm. Three minutes
-# leaves cold-CI margin. A longer compile fails with the printed case instead
-# of consuming the 60-minute nightly job.
-_COMPILE_DEADLINE_MS = 180_000
+# Legitimate per-commit compiles finish in about a minute warm. On a cold compile
+# cache the slowest one takes two to three minutes, and a slow GitHub runner has
+# taken almost six. Ten minutes leaves margin for that. A longer compile fails
+# with the printed case.
+_COMPILE_DEADLINE_MS = 600_000
 
 
 def _scan_flag(model: pathmc.PathModel) -> bool:

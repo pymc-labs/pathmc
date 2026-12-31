@@ -13,14 +13,15 @@
 #   limitations under the License.
 """Decide whether refreshed pytest-split timings should open a pull request.
 
-The weekly job records a full per-commit run into a new durations file. This
+The weekly job records every per-commit test into a new durations file. This
 script collects the same ``-m "not nightly"`` items CI runs and asks
 pytest-split how those items pack under the old and new timings. It opens a
 pull request only when the slowest group's estimated time would move by at
-least two minutes. A missing timing is treated as the average, matching
-pytest-split, so a new test is still assigned. Exit 0 means open a pull
-request. Exit 3 means the move is below the bar. Exit 1 means the recording
-is not safe to publish.
+least two minutes. A test missing from the old timings is treated as the
+average, matching pytest-split, so a new test is still assigned. A test missing
+from the new timings is an error. Exit 0 means open a pull request. Exit 3
+means the move is below the bar. Exit 1 means the recording is not safe to
+publish.
 """
 
 from __future__ import annotations
@@ -179,6 +180,13 @@ def main(argv: list[str] | None = None) -> int:
                     "a pull request."
                 )
         items = collect_per_commit_items()
+        missing = sorted({item.nodeid for item in items} - new.keys())
+        if missing:
+            raise ValueError(
+                f"{len(missing)} per-commit tests have no recorded timing, "
+                f"starting with {missing[0]}. The recording is incomplete. Do "
+                "not open a pull request."
+            )
         should_open, summary = drift_summary(
             items=items,
             old=old,
